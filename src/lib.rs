@@ -1,10 +1,10 @@
 //! ApiMocktle for OpenIDEA.
 //!
 //! OpenIDEA plugins are WebAssembly components, so there is no Java parser to
-//! borrow: routes are recovered from tokens (`spring`), described with JSON
-//! Schema (`model`) and handed to three consumers — Search Everywhere through
-//! the `endpoints` contribution, a dashboard view, and an ApiMocktle / YApi
-//! server through `host::fetch`.
+//! borrow: `syntax` adapters recover a `FileModel` with tree-sitter, `spring`
+//! derives routes/parameters/summaries, `model` describes schemas, and three
+//! consumers use them — Search Everywhere through the `endpoints` contribution,
+//! a dashboard view, and an ApiMocktle / YApi server through `host::fetch`.
 
 pub mod classfile;
 pub mod deps;
@@ -30,7 +30,7 @@ use openidea_plugin::{
 use serde_json::{Value, json};
 
 use crate::model::Endpoint;
-use crate::scan::ScanResult;
+use crate::scan::{ScanResult, under};
 
 pub const VIEW: &str = "dashboard";
 const PAGE: &str = include_str!("page.html");
@@ -138,10 +138,10 @@ fn category_desc() -> &'static str {
 pub struct ApiMocktle {
     /// Project root to its last full scan (DTOs resolved); cleared by refresh.
     cache: HashMap<String, Rc<ScanResult>>,
-    /// Routes only, for the endpoints provider and its 2-second budget.
+    /// Routes only, for dashboard/"go to source" when the full cache is cold.
     routes: HashMap<String, Rc<ScanResult>>,
-    /// Overrides `SCAN_BUDGET`, for tests that need the DTO pass to run out of
-    /// time on purpose. `None` in production; not a plugin setting.
+    /// Overrides the task scan allowance, for tests that need the DTO pass to
+    /// run out of time on purpose. `None` in production; not a plugin setting.
     ///
     /// This is not `#[cfg(test)]` on purpose: `tests/` links the library as a
     /// normal dependency, where `cfg(test)` is off, so a test-gated field would
@@ -175,17 +175,17 @@ fn config() -> Result<Config, Error> {
     Ok(Config { base, token })
 }
 
-/// Stop a scan just under the host's five-second call limit. Overrunning gets
-/// the instance reaped — and the in-memory scan cache with it — so the next
-/// call starts from zero and overruns again. 4.2 s leaves 800 ms to finish and
-/// return, the same margin the export batch uses.
+/// Stop a non-task scan just under the host's five-second call limit.
+/// Overrunning gets the instance reaped — and the in-memory scan cache with
+/// it — so the next call starts from zero and overruns again. 4.2 s leaves
+/// 800 ms to finish and return.
 const SCAN_BUDGET: Duration = Duration::from_millis(4_200);
 /// The budget a scan gets while a `host::begin_task` is open: the host raises
 /// the call's wall clock from 5 s to 60 s for as long as the task is open and
 /// keeps renewing it on every `report` (`plugins/README.md`, `tasks.begin`).
 ///
-/// 50 s leaves 10 s of the 60 to build the export queue and send its first
-/// batch inside the same call. Without this, a project whose DTO closure needs
+/// 50 s leaves 10 s of the 60 to finish the DTO closure and build the export
+/// queue inside the same call. Without this, a project whose DTO closure needs
 /// more than 4.2 s could never be exported at all — retrying reproduced the
 /// same refusal every time, because the scan always started from zero.
 const TASK_SCAN_BUDGET: Duration = Duration::from_millis(50_000);
@@ -224,9 +224,9 @@ fn scan_options_narrowed(only_path: Option<&str>, budget: Duration) -> scan::Opt
 /// read one source file per DTO type for nothing: on a 300-controller project
 /// that was 388 of 713 `read_file` calls.
 ///
-/// `route_options()` cannot be reused here: its 400-file cap exists for the
-/// endpoints provider's 2 s budget, and a dashboard that silently listed fewer
-/// controllers than the project has would be a wrong answer, not a fast one.
+/// Unlike a benchmark's `file_limit = 400` route tier, this keeps `FILE_LIMIT`:
+/// a dashboard that silently listed fewer controllers than the project has
+/// would be a wrong answer, not a fast one.
 fn route_only_options() -> scan::Options {
     scan::Options { resolve_dto: false, ..scan_options() }
 }
@@ -320,12 +320,6 @@ fn pause_for_another_target(queued_base: &str, current_base: &str) -> Error {
         },
     );
     Error::Failed(i18n::paused_for_target(&mismatch))
-}
-
-/// `path` is `target` or inside it, whichever separator the host used.
-fn under(path: &str, target: &str) -> bool {
-    let target = target.trim_end_matches(['/', '\\']);
-    path == target || path.starts_with(&format!("{target}/")) || path.starts_with(&format!("{target}\\"))
 }
 
 /// The file or folder a command was run on: the argument first (a Project view
@@ -506,16 +500,11 @@ impl ApiMocktle {
             };
             return Err(Error::Failed(text.into()));
         }
-        // A name several types answer to cannot be resolved from the field mention
-        // alone. Export updates by `method + path`, so a document built from the
-        // wrong type would replace a correct one — refusing is the safer failure.
+        // A name several types answer to may still be resolved by the endpoint's
+        // own scope/import; record the remaining ambiguity for diagnosis instead
+        // of refusing every endpoint in a real project that uses common names.
         let ambiguous = scanned.dto.ambiguous_names();
         if !ambiguous.is_empty() {
-            // A warning rather than a refusal: the scoped resolution above already
-            // gives each endpoint its own declaration, and a name only shows up here
-            // when the project itself cannot settle it. Refusing every export on a
-            // real project with a common name (`Result`, `PageParam`) proved too
-            // blunt; the log names them so a wrong document can be traced.
             host::log(
                 LogLevel::Warn,
                 &format!("ApiMocktle: 类型名有歧义，按作用域解析 {ambiguous:?}"),
@@ -584,7 +573,7 @@ impl ApiMocktle {
             })
             .collect();
         let total = items.len();
-        // The queue records the destination it was built for. Later batches read
+        // The queue records the destination it was built for. Later retries read
         // it back, so a settings change cannot silently redirect what is left.
         let queue = json!({
             "base": yapi::normalize_base(&cfg.base),
@@ -667,8 +656,8 @@ impl ApiMocktle {
         let queued = items.len();
         let client = yapi::Client { base: cfg.base.clone(), token: cfg.token.clone(), project_id: project_id.clone() };
 
-        // Category ids are kept between batches: every lookup is a round trip,
-        // and a five-second command budget only fits so many.
+        // Category ids are kept between retries: every lookup is a round trip,
+        // and a new lookup is needed only for a category not yet cached.
         let mut categories = load_categories(&base, &project_id);
         let mut known: HashMap<String, HashMap<String, String>> = HashMap::new();
         let mut saved = 0usize;
@@ -807,7 +796,7 @@ impl ApiMocktle {
         Ok(summary)
     }
 
-    /// One more batch, driven by the host's schedule instead of a click.
+    /// One more retry, driven by the host's schedule instead of a click.
     fn auto_continue(&mut self) -> Result<(), Error> {
         if host::storage::get(QUEUE_KEY)?.is_none() {
             host::remove_status_item("sync");
@@ -831,10 +820,10 @@ impl ApiMocktle {
 
     /// Runs an export command with a chosen scan deadline.
     ///
-    /// The production entry points read `SCAN_BUDGET`, which no host setting can
-    /// change — so the integration test that pins the DTO-deadline refusal (it
-    /// has to make the closure miss its deadline while a complete scan still
-    /// succeeds) drives the command through this door instead.
+    /// The production entry points use the task scan allowance, which no host
+    /// setting can change — so the integration test that pins the DTO-deadline
+    /// refusal (it has to make the closure miss its deadline while a complete
+    /// scan still succeeds) drives the command through this door instead.
     #[doc(hidden)]
     pub fn run_command_in_tests(
         &mut self,
@@ -1073,7 +1062,16 @@ impl Views for ApiMocktle {
                             value.get("method").and_then(Value::as_str),
                         ) {
                             (Some(file), Some(path), Some(method)) => {
-                                Some((file.to_owned(), path.to_owned(), method.to_owned()))
+                                Some((
+                                    file.to_owned(),
+                                    path.to_owned(),
+                                    method.to_owned(),
+                                    value
+                                        .get("handler")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .to_owned(),
+                                ))
                             }
                             _ => None,
                         };
@@ -1196,7 +1194,7 @@ impl ApiMocktle {
         ctx: &Invocation,
         index: usize,
         target: Option<String>,
-        wanted: Option<(String, String, String)>,
+        wanted: Option<(String, String, String, String)>,
     ) -> Result<String, Error> {
         // The dashboard's per-endpoint sync writes the same documents
         // `export-project` does, so it needs the same refusal: a partial graph
@@ -1207,11 +1205,12 @@ impl ApiMocktle {
         // point at a different endpoint. Fall back to the index for old pages.
         let endpoint = wanted
             .as_ref()
-            .and_then(|(file, path, method)| {
+            .and_then(|(file, path, method, handler)| {
                 scanned.endpoints.iter().find(|e| {
                     &e.file == file
                         && &e.path == path
                         && e.method.as_deref().unwrap_or("ANY") == method.as_str()
+                        && e.handler() == handler.as_str()
                 })
             })
             .or_else(|| scanned.endpoints.get(index))
@@ -2078,6 +2077,7 @@ public class UploadController {
                         "file": "/proj/src/UserController.java",
                         "path": "/api/users/create",
                         "method": "POST",
+                        "handler": "UserController#create",
                         "project": "p1",
                     })
                     .to_string(),
@@ -2102,6 +2102,13 @@ public class UploadController {
             .collect();
         let toast = toasts.last().expect("the page was told the outcome");
         assert_eq!(toast["ok"], true, "the sync succeeded: {toast}");
+    }
+
+    #[test]
+    fn export_scope_compares_mixed_path_separators() {
+        assert!(under("C:/proj/src/A.java", "C:\\proj\\src"));
+        assert!(under("C:\\proj\\src\\A.java", "C:/proj/src/"));
+        assert!(!under("C:/proj/src2/A.java", "C:/proj/src"));
     }
 
     #[test]

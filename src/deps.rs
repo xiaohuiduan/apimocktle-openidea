@@ -612,24 +612,26 @@ fn parse_pom(text: &str) -> Pom {
                     }
                 }
                 _ if container == "dependency" && dep.is_some() => {
-                    let dep = dep.as_mut().expect("checked");
-                    match name {
-                        "groupId" => dep.g = value,
-                        "artifactId" => dep.a = value,
-                        "version" => dep.v = Some(value),
-                        "scope" => dep.scope = Some(value),
-                        "classifier" => dep.classifier = Some(value).filter(|s| !s.is_empty()),
-                        "optional" => dep.optional = value == "true",
-                        _ => {}
+                    if let Some(dep) = dep.as_mut() {
+                        match name {
+                            "groupId" => dep.g = value,
+                            "artifactId" => dep.a = value,
+                            "version" => dep.v = Some(value),
+                            "scope" => dep.scope = Some(value),
+                            "classifier" => dep.classifier = Some(value).filter(|s| !s.is_empty()),
+                            "optional" => dep.optional = value == "true",
+                            _ => {}
+                        }
                     }
                 }
                 _ if container == "parent" && parent.is_some() => {
-                    let parent = parent.as_mut().expect("checked");
-                    match name {
-                        "groupId" => parent.g = value,
-                        "artifactId" => parent.a = value,
-                        "version" => parent.v = Some(value),
-                        _ => {}
+                    if let Some(parent) = parent.as_mut() {
+                        match name {
+                            "groupId" => parent.g = value,
+                            "artifactId" => parent.a = value,
+                            "version" => parent.v = Some(value),
+                            _ => {}
+                        }
                     }
                 }
                 _ if container == "project" => match name {

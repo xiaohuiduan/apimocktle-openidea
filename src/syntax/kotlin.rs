@@ -4,7 +4,7 @@
 use tree_sitter::{Node, Parser};
 
 use super::common::{
-    collect_arg_values, direct_children, doc_comment, first_descendant, first_direct,
+    collect_kotlin_arg_values, direct_children, doc_comment, first_descendant, first_direct,
     raw_string_value, simple_name, text, trimmed,
 };
 use crate::spring::{Ann, Arg, Class, Field, FileModel, Method, Param};
@@ -24,6 +24,7 @@ pub fn parse(src: &str) -> FileModel {
     let mut model = FileModel::default();
     let mut pending_doc: Option<String> = None;
     let mut pending_anns: Vec<Ann> = Vec::new();
+    let mut top_fields: Vec<Field> = Vec::new();
     for child in named_children(root) {
         match child.kind() {
             "package_header" => {
@@ -68,11 +69,30 @@ pub fn parse(src: &str) -> FileModel {
                     flatten(&mut model.classes, children, &owner);
                 }
             }
+            "property_declaration" => {
+                pending_doc = None;
+                pending_anns.clear();
+                if let Some(mut field) =
+                    property_field_mode(src, child, String::new(), Vec::new(), true, true)
+                {
+                    field.ty.clear();
+                    top_fields.push(field);
+                }
+            }
             _ => {
                 pending_doc = None;
                 pending_anns.clear();
             }
         }
+    }
+    // Top-level `const val`s are visible to every class in the Kotlin file.
+    // Hang their values off the first parsed class as empty-typed fields (so
+    // DTO schemas ignore them) and let the route-constant resolver read them
+    // by bare name or through the class's constant table.
+    if !top_fields.is_empty()
+        && let Some(holder) = model.classes.first_mut()
+    {
+        holder.fields.extend(top_fields);
     }
     model
 }
@@ -134,12 +154,28 @@ fn type_decl(src: &str, node: Node<'_>, doc: String, leading_anns: Vec<Ann>) -> 
         }
     }
     if let Some(body) = first_direct(node, &["class_body", "enum_class_body"]) {
-        parse_body(src, body, &mut class);
+        // Object/companion constants (and route constants in Kotlin objects)
+        // are commonly untyped `const val`s; keep their values for the route
+        // resolver. Ordinary class properties still require a declared type
+        // so inferred non-constant state does not become DTO fields.
+        parse_body_mode(
+            src,
+            body,
+            &mut class,
+            node.kind() == "object_declaration",
+            false,
+        );
     }
     Some(class)
 }
 
-fn parse_body(src: &str, body: Node<'_>, class: &mut Class) {
+fn parse_body_mode(
+    src: &str,
+    body: Node<'_>,
+    class: &mut Class,
+    allow_untyped_constants: bool,
+    only_const_properties: bool,
+) {
     let mut pending_doc: Option<String> = None;
     let mut pending_anns: Vec<Ann> = Vec::new();
     for child in named_children(body) {
@@ -173,8 +209,32 @@ fn parse_body(src: &str, body: Node<'_>, class: &mut Class) {
             "property_declaration" => {
                 let doc = pending_doc.take().unwrap_or_default();
                 let leading = std::mem::take(&mut pending_anns);
-                if let Some(field) = property_field(src, child, doc, leading) {
+                if let Some(field) = property_field_mode(
+                    src,
+                    child,
+                    doc,
+                    leading,
+                    allow_untyped_constants,
+                    only_const_properties,
+                )
+                {
                     class.fields.push(field);
+                }
+            }
+            "companion_object" => {
+                pending_doc = None;
+                pending_anns.clear();
+                if let Some(body) = first_direct(child, &["class_body"]) {
+                    let mut companion = Class::default();
+                    parse_body_mode(src, body, &mut companion, true, true);
+                    // Only `const val`s travel: type their fields empty so
+                    // `keep_field` never leaks companion state into a DTO
+                    // schema, while the route-constant resolver still sees
+                    // their values.
+                    for mut field in companion.fields {
+                        field.ty.clear();
+                        class.fields.push(field);
+                    }
                 }
             }
             kind if is_type_decl(kind) => {
@@ -216,24 +276,51 @@ fn class_parameter_field(src: &str, node: Node<'_>, leading_anns: Vec<Ann>) -> O
     })
 }
 
-fn property_field(src: &str, node: Node<'_>, doc: String, leading_anns: Vec<Ann>) -> Option<Field> {
+fn property_field_mode(
+    src: &str,
+    node: Node<'_>,
+    doc: String,
+    leading_anns: Vec<Ann>,
+    allow_untyped_constants: bool,
+    only_const_properties: bool,
+) -> Option<Field> {
+    let is_const = is_const_property(src, node);
+    if only_const_properties && !is_const {
+        return None;
+    }
     let declaration = first_direct(node, &["variable_declaration"])?;
     let name_node = first_direct(declaration, &["identifier"])?;
     let name = trimmed(src, name_node).to_owned();
     if name.is_empty() {
         return None;
     }
-    // Untyped properties (`val client = Client()`) were intentionally not
-    // fields in the old parser either: without a declared type there is no
-    // schema type to emit.
-    let ty = type_after_colon(src, declaration)?;
+    // Untyped class properties (`val client = Client()`) stay out of the DTO
+    // fields: without a declared type there is no schema type to emit. Inside
+    // a companion object, however, `const val BASE = "/api"` has no explicit
+    // type yet is a route constant; keep its value (with an empty schema type
+    // that `keep_field` filters if the outer class is ever resolved as a DTO).
+    let ty = type_after_colon(src, declaration);
     let value = value_after_equals(src, node);
+    if ty.is_none() && !(allow_untyped_constants && is_const) {
+        return None;
+    }
+    if ty.is_none() && value.is_none() {
+        return None;
+    }
     Some(Field {
         name,
-        ty,
+        ty: ty.unwrap_or_default(),
         anns: merged_annotations(src, node, leading_anns),
         doc,
         value,
+    })
+}
+
+fn is_const_property(src: &str, node: Node<'_>) -> bool {
+    first_direct(node, &["modifiers"]).is_some_and(|modifiers| {
+        named_children(modifiers).iter().any(|child| {
+            child.kind() == "property_modifier" && trimmed(src, *child) == "const"
+        })
     })
 }
 
@@ -465,20 +552,15 @@ fn parenthesized_args(src: &str, node: Node<'_>) -> Vec<Arg> {
             .any(|part| part.kind() == "=" && !part.is_named());
         if has_equals && named.len() >= 2 {
             let key = trimmed(src, named[0]).to_owned();
-            let mut arg = Arg {
-                key,
-                strings: Vec::new(),
-                idents: Vec::new(),
-            };
-            collect_arg_values(src, named[1], &mut arg);
+            let mut arg = Arg { key, ..Arg::default() };
+            collect_kotlin_arg_values(src, named[1], &mut arg);
             out.push(arg);
         } else {
             let mut arg = Arg {
                 key: "value".to_owned(),
-                strings: Vec::new(),
-                idents: Vec::new(),
+                ..Arg::default()
             };
-            collect_arg_values(src, child, &mut arg);
+            collect_kotlin_arg_values(src, child, &mut arg);
             out.push(arg);
         }
     }
@@ -545,12 +627,8 @@ fn value_arguments(src: &str, node: Node<'_>) -> Vec<Arg> {
         } else {
             ("value".to_owned(), first)
         };
-        let mut arg = Arg {
-            key,
-            strings: Vec::new(),
-            idents: Vec::new(),
-        };
-        collect_arg_values(src, value, &mut arg);
+        let mut arg = Arg { key, ..Arg::default() };
+        collect_kotlin_arg_values(src, value, &mut arg);
         out.push(arg);
     }
     out
@@ -698,5 +776,27 @@ class TaggedController {
         let model = parse(src);
         assert_eq!(model.package, "demo");
         let _ = crate::spring::endpoints(&model, src);
+    }
+
+    #[test]
+    fn companion_constants_keep_values_without_leaking_typed_state() {
+        let src = r#"
+            data class PayDto(val id: Long) {
+                val state: String = ""
+                companion object {
+                    const val BASE = "/api/pay"
+                    const val LIMIT: Int = 5
+                    val helper: String = "not a constant"
+                }
+            }
+        "#;
+        let model = parse(src);
+        let fields = &model.classes[0].fields;
+        let names: Vec<&str> = fields.iter().map(|field| field.name.as_str()).collect();
+        assert_eq!(names, vec!["id", "state", "BASE", "LIMIT"]);
+        for field in fields.iter().filter(|field| matches!(field.name.as_str(), "BASE" | "LIMIT")) {
+            assert!(field.ty.is_empty(), "companion constants must not become DTO properties: {field:?}");
+            assert!(field.value.is_some());
+        }
     }
 }

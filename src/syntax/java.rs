@@ -392,11 +392,7 @@ fn annotation_args(src: &str, list: Node<'_>) -> Vec<Arg> {
             };
             let key = trimmed(src, *key_node).to_owned();
             let value = parts.get(1).copied();
-            let mut arg = Arg {
-                key,
-                strings: Vec::new(),
-                idents: Vec::new(),
-            };
+            let mut arg = Arg { key, ..Arg::default() };
             if let Some(value) = value {
                 collect_arg_values(src, value, &mut arg);
             }
@@ -404,8 +400,7 @@ fn annotation_args(src: &str, list: Node<'_>) -> Vec<Arg> {
         } else {
             let mut arg = Arg {
                 key: "value".to_owned(),
-                strings: Vec::new(),
-                idents: Vec::new(),
+                ..Arg::default()
             };
             collect_arg_values(src, child, &mut arg);
             out.push(arg);

@@ -280,9 +280,11 @@ required = ["project.read", "storage", "net:api.example.com"]   # HTTPS
 
 - **没有类型系统**：DTO 字段来自文本级解析，跨文件继承、复杂泛型推导、接口多态都不完整；`List<User>` 这类常见形状可靠，
   `Result<? extends Base<T>>` 这类会退化成 `object`。
-- **路由常量只认纯字面量**：`Constants.PREFIX + "/x"` 这种拼接、以及 `String.format(...)`、枚举常量都不解析，
-  这类接口的路径会退回 `/`。常量的声明类按全限定名识别，但同名常量分属多个类、又既没写限定名也没 import 时
-  无法判断，同样退回 `/`。嵌套在别的类里的常量不支持（源码解析只读顶层类）。
+- **路由常量只支持字面量/标识符拼接**：`PREFIX + "/x"` 会按源码顺序折叠（包括限定写法 `Routes.PREFIX`、
+  Kotlin `companion object`/`object` 里的 `const val`，以及 `$NAME`/`${NAME}` 模板）；`String.format(...)`、
+  枚举常量和任意表达式不解析，这类接口的路径会退回 `/`。常量的声明类按全限定名识别，但同名常量分属多个类、
+  又既没写限定名也没 import 时无法判断，同样退回 `/`。嵌套在别的普通类里的常量不支持（companion 的
+  `const val` 归外层类所有，已支持）。
 - **依赖 jar 解析的边界**：只走 Maven（读项目 `pom.xml` 的依赖与传递 POM，最多 200 个 POM），Gradle 项目
   目前读不到仓库依赖；jar 要能在本地仓库里找到（`~/.m2/repository` 或设置里的路径），单个 jar 超过 12 MiB
   就跳过，一次扫描最多读 120 个 jar、单个类最多 32 个（超了就当解析不到）；class 里的 `@JsonProperty` 等
@@ -334,7 +336,7 @@ required = ["project.read", "storage", "net:api.example.com"]   # HTTPS
 ## 测试
 
 ```sh
-cargo test                      # 197 个用例：解析、Schema、ZIP/class、POM、路由常量、类型索引、扫描预算、DTO 超时不导出、YApi 编码、队列、i18n，以及端到端链路
+cargo test                      # 201 个用例：解析、Schema、ZIP/class、POM、路由常量、类型索引、扫描预算、DTO 超时不导出、YApi 编码、队列、i18n，以及端到端链路
 node script/check-pages.mjs     # 仪表盘在两种语言下的真实渲染（cargo test 跑不了 JS）
 pwsh script/package.ps1         # 重建组件并打包（含 icons/ 与 locales/）
 ```

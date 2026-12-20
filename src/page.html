@@ -288,7 +288,8 @@
       say("syncOne", [item.method, item.path]);
       send({
         op: "export-one", index, file: item.file, path: item.path,
-        method: (item.method || "ANY").toUpperCase(), project: target(),
+        method: (item.method || "ANY").toUpperCase(), handler: item.handler || "",
+        project: target(),
       });
     };
   };

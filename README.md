@@ -318,11 +318,13 @@ Rebuild and re-grant afterwards. This is the host's capability model, not a choi
 - **No type system**: DTO fields come from text-level parsing, so cross-file inheritance, complex generic inference
   and interface polymorphism are incomplete; common shapes like `List<User>` are reliable, while
   `Result<? extends Base<T>>` degrades to `object`.
-- **Route constants accept literals only**: concatenation such as `Constants.PREFIX + "/x"`, `String.format(...)`
-  and enum constants are not resolved, and those endpoints fall back to `/`. A constant's declaring class is
-  identified by fully qualified name, but when same-named constants live in several classes and there is neither a
-  qualifier nor an import, the name cannot be decided and the path falls back to `/`. Constants nested inside other
-  classes are not supported (source parsing reads top-level classes only).
+- **Route constants support literal/identifier concatenation only**: `PREFIX + "/x"` (in source order, including
+  qualified `Routes.PREFIX` and Kotlin companion/object `const val` plus `$NAME`/`${NAME}` templates) is folded;
+  `String.format(...)`, enum constants and arbitrary expressions are not, and those endpoints fall back to `/`.
+  A constant's declaring class is identified by fully qualified name, but when same-named constants live in several
+  classes and there is neither a qualifier nor an import, the name cannot be decided and the path falls back to `/`.
+  Constants nested inside other ordinary classes are not supported (companion `const val`s belong to their outer
+  class and are supported).
 - **Dependency-jar boundaries**: Maven only (reading the project's `pom.xml` dependency and transitive POMs, at most
   200 POMs); Gradle projects cannot see repository dependencies yet. A jar must be findable in the local repository
   (`~/.m2/repository` or the path in the settings); a jar larger than 12 MiB is skipped, at most 120 jars are read
@@ -384,7 +386,7 @@ Rebuild and re-grant afterwards. This is the host's capability model, not a choi
 ## Tests
 
 ```sh
-cargo test                      # 197 tests: parsing, schema, ZIP/class, POM, route constants, the type index, the scan budget, refusing an export on a DTO deadline, YApi encoding, queue, i18n, and the end-to-end path
+cargo test                      # 201 tests: parsing, schema, ZIP/class, POM, route constants, the type index, the scan budget, refusing an export on a DTO deadline, YApi encoding, queue, i18n, and the end-to-end path
 node script/check-pages.mjs     # the dashboard's real rendering in both languages (cargo test cannot run JS)
 pwsh script/package.ps1         # rebuild the component and pack it (including icons/ and locales/)
 ```

@@ -334,8 +334,9 @@ fn index_of(paths: Vec<String>) -> HashMap<String, Vec<String>> {
 ///
 /// `scopes` keeps the qualified identity alongside, keyed by
 /// `package::Outer::Name`, and `ambiguous` records the simple names that turned out
-/// to mean more than one type. An export refuses to send a name that is ambiguous
-/// rather than guessing which one the endpoint meant.
+/// to mean more than one type. Scoped lookups still resolve their own declaration;
+/// a bare lookup that would have to guess returns `None`, and exports log the
+/// ambiguous names as a warning (see `lib::scan_for_export`).
 #[derive(Clone, Debug, Default)]
 pub struct DtoIndex {
     pub fields: HashMap<String, Vec<FieldSpec>>,
@@ -585,17 +586,7 @@ impl DtoIndex {
             .insert((scope.to_owned(), name.to_owned()), qualified.to_owned());
     }
 
-    /// Marks `name` as meaning more than one type.
-    fn mark_ambiguous(&mut self, name: String) {
-        self.ambiguous.insert(name);
-    }
-
-    /// Whether `name` means more than one type in this project.
-    pub fn is_ambiguous(&self, name: &str) -> bool {
-        self.ambiguous.contains(name)
-    }
-
-    /// Ambiguous simple names, sorted, for a refusal message.
+    /// Ambiguous simple names, sorted, for the export warning.
     pub fn ambiguous_names(&self) -> Vec<String> {
         let mut names: Vec<String> = self.ambiguous.iter().cloned().collect();
         names.sort();
@@ -655,13 +646,14 @@ impl ScanResult {
 
 /// `path` is `target` or inside it, whichever separator the host used.
 ///
-/// The same test `lib::under` makes, repeated here because the scan takes the
-/// path as an option rather than reaching back into the plugin module.
-fn under(path: &str, target: &str) -> bool {
+/// Shared by the scan's `only_path` filter and the export's picked-endpoint
+/// filter so a Windows target with backslashes and a forward-slash file path
+/// cannot disagree about the scope.
+pub(crate) fn under(path: &str, target: &str) -> bool {
+    let path = path.replace('\\', "/");
+    let target = target.replace('\\', "/");
     let target = target.trim_end_matches(['/', '\\']);
-    path == target
-        || path.starts_with(&format!("{target}/"))
-        || path.starts_with(&format!("{target}\\"))
+    path == target || path.starts_with(&format!("{target}/"))
 }
 
 /// Scans the project for controller routes.
@@ -1495,47 +1487,45 @@ fn resolve_anns(
 ) {
     for ann in anns {
         for arg in &mut ann.args {
-            // A bare literal is already the route.
-            if arg.idents.is_empty() {
+            // `method = RequestMethod.GET` is an enum choice, never a string
+            // route; keep its identifiers so `verb_of` can read the last one.
+            if arg.values.is_empty() || arg.key == "method" {
                 continue;
             }
-            // An identifier that stands alone (`@PostMapping(PATH)`) is replaced
-            // outright, which keeps the existing behaviour for the common case.
-            if arg.strings.is_empty() {
-                if let Some(value) =
-                    consts.lookup(project, options, index, &arg.idents, imports, class)
-                {
-                    arg.strings.push(value);
-                    arg.idents.clear();
-                }
-                continue;
-            }
-            // A concatenation (`USER + "/list"`, `PREFIX + "/create"`) parses into
-            // both lists, and dropping either half loses part of the route — the
-            // literal-only branch used to `continue` here, which silently turned
-            // `/api/user/list` into `/list`. Substitute each identifier and keep the
-            // literals, in source order.
-            let mut pieces: Vec<String> = Vec::new();
-            let mut resolved_all = true;
-            for ident in &arg.idents {
-                match consts.lookup(
-                    project,
-                    options,
-                    index,
-                    std::slice::from_ref(ident),
-                    imports,
-                    class,
-                ) {
-                    Some(value) => pieces.push(value),
-                    None => {
-                        resolved_all = false;
-                        break;
+            // Resolve each scalar value (or array element) in source order.
+            // Keeping the ordered parts is what makes `"prefix/" + SUFFIX` and
+            // `Routes.PREFIX + "/x"` come out in the right order, and lets a
+            // Kotlin `$BASE/sub` template become `BASE + "/sub"`.
+            let mut resolved: Vec<String> = Vec::with_capacity(arg.values.len());
+            let mut all_resolved = true;
+            for value in &arg.values {
+                let mut text = String::new();
+                for part in value {
+                    match part {
+                        spring::ArgPart::Str(s) => text.push_str(s),
+                        spring::ArgPart::Ident(idents) => {
+                            match consts.lookup(project, options, index, idents, imports, class) {
+                                Some(found) => text.push_str(&found),
+                                None => {
+                                    all_resolved = false;
+                                    break;
+                                }
+                            }
+                        }
                     }
                 }
+                if !all_resolved {
+                    break;
+                }
+                resolved.push(text);
             }
-            if resolved_all {
-                pieces.extend(arg.strings.iter().cloned());
-                arg.strings = vec![pieces.concat()];
+            if all_resolved {
+                arg.values = resolved
+                    .iter()
+                    .cloned()
+                    .map(|text| vec![spring::ArgPart::Str(text)])
+                    .collect();
+                arg.strings = resolved;
                 arg.idents.clear();
             }
         }
@@ -1692,8 +1682,6 @@ fn resolve_dtos(
         }
     }
     let mut tried: HashSet<String> = HashSet::new();
-    // Bare names more than one type answers to; the export refuses on any.
-    let ambiguous: HashSet<String> = HashSet::new();
     let mut budget = options.type_budget.unwrap_or(TYPE_BUDGET);
     // The queue grows as types are resolved (each type adds the types its fields
     // mention), so `done + queue.len()` is not a fixed denominator: it rises as
@@ -1715,8 +1703,9 @@ fn resolve_dtos(
         // `Request` are two different types and both must be resolved.
         // Identity is settled by, in order: the endpoint's own scope, the package
         // its imports name for this type, then a unique candidate anywhere. When
-        // none of them settles it, the name is ambiguous and export refuses rather
-        // than save a document built from the wrong type.
+        // none of them settles it, a bare lookup falls back to the recorded simple
+        // entry (or misses); `DtoIndex::insert` records conflicts for the export
+        // warning, while scoped endpoint lookups continue to use their own type.
         // This endpoint's file says which package a bare name comes from; that is
         // the only thing that tells two same-named top-level types apart.
         // A dotted reference (`com.alpha.Payload`) names the type outright, so it
@@ -1869,9 +1858,6 @@ fn resolve_dtos(
                 progress(half + into, base);
             }
         }
-    }
-    for name in ambiguous {
-        dto.mark_ambiguous(name);
     }
     (dto, stop)
 }

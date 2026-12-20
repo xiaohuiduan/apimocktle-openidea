@@ -305,7 +305,8 @@ expectMessages("en", EN);
       message.index === 1 &&
       message.file === "/proj/src/UserController.java" &&
       message.path === "/api/users/create" &&
-      message.method === "POST"
+      message.method === "POST" &&
+      message.handler === "UserController#list"
     ),
     `${label}: Sync this one identifies the clicked endpoint, got ${JSON.stringify(posted)}`
   );

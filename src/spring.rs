@@ -19,6 +19,19 @@ pub struct Arg {
     pub key: String,
     pub strings: Vec<String>,
     pub idents: Vec<String>,
+    /// Ordered pieces of the annotation value: one inner vector per scalar
+    /// value (or array element), each holding string literals and qualified
+    /// identifier references in source order. `strings`/`idents` remain the
+    /// flattened views used by annotation readers; route-constant folding uses
+    /// this structure so `"api/" + PREFIX` and `Routes.PREFIX + "/x"` keep
+    /// their order and qualified names.
+    pub values: Vec<Vec<ArgPart>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ArgPart {
+    Str(String),
+    Ident(Vec<String>),
 }
 
 impl Ann {
@@ -205,7 +218,7 @@ fn class_tag(anns: &[Ann]) -> Option<String> {
 /// or `@ApiOperation("…")` / `@ApiOperation(value = "…")` (Swagger 2).
 ///
 /// Swagger 2 writes the title as the bare value (`@ApiOperation("支付回调")`), which
-/// `parse_ann_args` stores under the default key `value`.
+/// the annotation-argument adapter stores under the default key `value`.
 fn method_title(anns: &[Ann]) -> Option<String> {
     annotation_text(anns, "Operation", "summary")
         .or_else(|| annotation_text(anns, "ApiOperation", "value"))
