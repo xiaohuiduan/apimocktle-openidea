@@ -22,7 +22,7 @@ OpenIDEA 插件运行在 WASM 沙箱里，没有 Java PSI、没有 Swing、没�
 
 | IntelliJ 版 | 本插件 |
 | - | - |
-| Java PSI + 类型解析 | 自写词法分析 + 结构解析（`src/java.rs`、`src/spring.rs`） |
+| Java PSI + 类型解析 | tree-sitter Java/Kotlin 语法树 + 共享路由/DTO 规则（`src/syntax/`、`src/spring.rs`） |
 | ToolWindow（Swing / JBList） | `[[contributes.views]]` + 沙箱 HTML 视图（`postMessage` 通信） |
 | AnAction / 右键菜单 | `[[contributes.commands]]` + `[[contributes.menus]]` |
 | PersistentStateComponent | `host::storage` + `[[contributes.settings]]` |
@@ -77,6 +77,17 @@ OpenIDEA 插件运行在 WASM 沙箱里，没有 Java PSI、没有 Swing、没�
 升级后在插件详情里点 **Reload（重载）** 即可生效，不需要重启整个 IDE。
 
 ### 开发期链接
+
+组件内置 tree-sitter 的 Java/Kotlin C parser，编译 `wasm32-wasip2` 需要 C 交叉编译工具链。
+`script/package.ps1` 支持任选一种配置：
+
+- `WASI_SDK_PATH` 指向 wasi-sdk 35（使用其 `clang.exe` 与 `llvm-ar.exe`）；
+- `ZIG_PATH` 指向 Zig 0.17.1 的 `zig.exe`（仓库内 `script/zig-cc.cmd` / `script/zig-ar.cmd`
+  包装器固定 wasm32-wasi target）；
+- 显式设置 `CC_wasm32_wasip2` 与 `AR_wasm32_wasip2`。
+
+直接运行 `cargo build --release --target wasm32-wasip2` 时需要自行导出同样的
+`CC_wasm32_wasip2` / `AR_wasm32_wasip2` 环境变量；`pwsh script/package.ps1` 会在自己的构建进程中自动推导。
 
 ```sh
 rustup target add wasm32-wasip2
@@ -228,12 +239,13 @@ cargo run --release --example component_api -- dist/plugin.wasm # 读组件的�
 4. `Ctrl/Cmd+Shift+A` → 搜索接口，或在 `.http` 文件里直接补全 URL。
 
 导出一次点击就够。发送过程自己开一个后台任务（IDE 的后台任务区显示「ApiMocktle: 同步接口」及其进度），
-把这次调用的墙钟从宿主的 5 秒放宽到 60 秒、每发一个接口就续期一次，所以一批的上限是 **50 秒**而不是接口条数：
-实测速度下（每个接口约 7.7 毫秒）三千多个接口约 30 秒发完，整个项目一次点完，不需要中途再点「继续」。
-只有服务器慢到 50 秒还发不完时，剩下的才进队列，由 `on-schedule:60` 每分钟自动推进一批，状态栏显示
-「同步中 · 剩 N」，全部完成时补一条通知。
+把这次调用的墙钟从宿主的 5 秒放宽到 60 秒、每发一个接口就续期一次；导出循环没有总时长或接口条数上限，
+会一直循环到**整个队列**发完，所以服务器只是慢也会在同一次调用里传完，不需要中途再点「继续」。
 
-想立刻推下一批，仍可点通知里的 **立即继续** 或运行命令 *ApiMocktle: 继续同步剩余接口*。队列存在插件存储
+只有用户取消、服务器连续 20 秒没有任何成功保存，或调用被中断时，剩余接口才留在队列里。此时状态栏显示
+「同步中 · 剩 N」，`on-schedule:60` 会作为兜底每分钟自动重试，全部完成时补一条通知。
+
+想立刻重试剩余队列，可点通知里的 **立即继续** 或运行命令 *ApiMocktle: 继续同步剩余接口*。队列存在插件存储
 里，关窗口不丢，重启 IDE 后会接着走。
 
 队列记住自己是为哪个服务器、哪个令牌建的。导出进行中改了服务器地址或令牌，剩余批次**暂停**而不是改投到
@@ -305,10 +317,12 @@ required = ["project.read", "storage", "net:api.example.com"]   # HTTPS
 
 | 文件 | 作用 |
 | - | - |
-| `src/java.rs` | Java/Kotlin 词法分析：标识符、字符串、注释、括号匹配、UTF-16 位置 |
-| `src/spring.rs` | 结构化解析：类/方法/字段/参数/注解，生成 `RawEndpoint` |
+| `src/syntax/{java,kotlin}.rs` | tree-sitter 适配器：Java/Kotlin 语法树 → 共享 `FileModel` |
+| `src/syntax/common.rs` | 注解参数、字符串字面量、文档注释的共享辅助 |
+| `src/spring.rs` | 共享模型 + 语言无关的路由/参数/摘要规则；`Language` 分派 |
+| `src/text.rs` | UTF-16 `LineIndex`：字节偏移 → 0-based 行 + 列 |
 | `src/model.rs` | 接口模型、泛型拆分、JSON Schema 生成 |
-| `src/scan.rs` | 项目扫描：文本搜索 → 解析 → DTO 传递闭包（项目源码 + 依赖 jar） |
+| `src/scan.rs` | 项目扫描：文本搜索 → 解析 → DTO 传递闭包 + Spring Cloud 模块标签（`pom.xml` artifactId / 目录名兜底） |
 | `src/deps.rs` | 依赖 jar 解析：POM 依赖树 → 本地仓库 jar → 类定义，带缓存与读取预算 |
 | `src/classfile.rs` | `.class` 文件解析：字段、泛型 `Signature`、父类与类型参数 |
 | `src/zip.rs` | jar 的最小 ZIP 读取（中央目录 + stored/deflate 条目） |
@@ -320,7 +334,7 @@ required = ["project.read", "storage", "net:api.example.com"]   # HTTPS
 ## 测试
 
 ```sh
-cargo test                      # 115 个用例：解析、Schema、ZIP/class、POM、路由常量、类型索引、扫描预算、DTO 超时不导出、YApi 编码、队列、i18n，以及端到端链路
+cargo test                      # 197 个用例：解析、Schema、ZIP/class、POM、路由常量、类型索引、扫描预算、DTO 超时不导出、YApi 编码、队列、i18n，以及端到端链路
 node script/check-pages.mjs     # 仪表盘在两种语言下的真实渲染（cargo test 跑不了 JS）
 pwsh script/package.ps1         # 重建组件并打包（含 icons/ 与 locales/）
 ```

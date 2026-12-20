@@ -560,6 +560,14 @@ struct Pom {
     deps: Vec<PomDep>,
 }
 
+/// The Maven project's own artifactId (not the `<parent>` one), or `None` for
+/// a missing, empty or unresolved-property value.
+pub(crate) fn pom_artifact(text: &str) -> Option<String> {
+    let artifact = parse_pom(text).artifact?;
+    let artifact = artifact.trim();
+    (!artifact.is_empty() && !artifact.contains("${")).then(|| artifact.to_owned())
+}
+
 /// A tolerant POM reader: comments are stripped and tags are walked in order,
 /// so namespaces, attribute order and formatting don't matter. Only direct
 /// children count (`<exclusion><groupId>` must not overwrite the dependency's

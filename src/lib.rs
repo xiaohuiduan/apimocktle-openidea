@@ -9,10 +9,11 @@
 pub mod classfile;
 pub mod deps;
 pub mod i18n;
-pub mod java;
 pub mod model;
 pub mod scan;
 pub mod spring;
+mod syntax;
+mod text;
 pub mod yapi;
 pub mod zip;
 
@@ -33,21 +34,16 @@ use crate::scan::ScanResult;
 
 pub const VIEW: &str = "dashboard";
 const PAGE: &str = include_str!("page.html");
-/// Interfaces one call may start.
+/// How long an export may keep failing without a successful save before it
+/// leaves the rest of the queue for the scheduled retry.
 ///
-/// A guard, not the real limit: the loop also stops itself on the budget, and a
-/// local ApiMocktle answers in a few milliseconds, so the budget is what stops a
-/// slow server. High enough that a whole project fits in one call — 3 598
-/// interfaces at the measured ~7.7 ms each is ~28 s, inside the task budget.
-const BATCH: usize = 20_000;
-/// How long one batch may keep starting interfaces.
-///
-/// Export always runs inside a `host::begin_task` (`flush_export`), which raises
-/// the call from the host's 5 s to 60 s and renews it on every report — so 50 s
-/// is the real allowance, leaving 10 s to finish and report. At the measured
-/// ~7.7 ms per interface this fits ~6 500 of them, i.e. a whole project in one
-/// call instead of one batch per minute.
-const EXPORT_BUDGET: Duration = Duration::from_millis(50_000);
+/// A healthy or merely slow server is *not* cut off by this: every interface
+/// reports to the task, which renews the host's background call allowance, and
+/// a successful save resets this stall clock. The guard only stops a dead or
+/// misbehaving server from holding one plugin call open for hours; each HTTP
+/// request has its own 3 s timeout, so a stalled queue pauses after a few
+/// failed attempts instead of spinning through every item.
+const EXPORT_STALL_BUDGET: Duration = Duration::from_secs(20);
 const QUEUE_KEY: &str = "export:queue";
 /// Category ids per server and project, kept across batches. The base URL is
 /// part of the key so a `catid` from one server is never used on another.
@@ -156,7 +152,8 @@ pub struct ApiMocktle {
     /// Overrides `scan::TYPE_BUDGET`, for the same reason: the test that pins
     /// the cap's refusal has to reach the cap without a 5 000-type project.
     type_budget_override: Option<usize>,
-    /// Overrides `EXPORT_BUDGET`; see `set_export_budget_for_tests`.
+    /// Test-only elapsed cutoff for the export loop; `None` in production,
+    /// where the loop drains until done, cancelled, or stalled.
     export_budget_override: Option<Duration>,
 }
 
@@ -527,7 +524,8 @@ impl ApiMocktle {
         Ok((scanned, project))
     }
 
-    /// Builds one export queue for the endpoints and sends its first batch.
+    /// Builds one export queue for the endpoints and drains it in this call
+    /// unless interrupted, cancelled, or stalled.
     /// `only_path` limits it to one file or folder.
     fn start_export(
         &mut self,
@@ -605,8 +603,9 @@ impl ApiMocktle {
         self.flush_export(&cfg, true)
     }
 
-    /// Sends the next batch of the queued export. `notify` false keeps the
-    /// interface quiet when the host's schedule drives the batch.
+    /// Drains the queued export (or the next retry after an interruption).
+    /// `notify` false keeps the interface quiet when the host's schedule drives
+    /// the retry.
     ///
     /// Opens a background task first: the host gives a plain command 5 s, and at
     /// the measured ~7.7 ms per interface that is about 200 of them — which is
@@ -621,7 +620,8 @@ impl ApiMocktle {
         result
     }
 
-    /// The batch loop, reporting progress on `task` so its budget keeps renewing.
+    /// The export loop, reporting progress on `task` so its budget keeps
+    /// renewing for as long as interfaces are still succeeding.
     fn flush_export_on_task(
         &mut self,
         cfg: &Config,
@@ -676,17 +676,26 @@ impl ApiMocktle {
         let mut rest: Vec<Value> = Vec::new();
         let mut sent = 0usize;
         let started = Instant::now();
+        let mut last_success = started;
         let total = items.len();
-        let budget = self.export_budget_override.unwrap_or(EXPORT_BUDGET);
+        let mut items_iter = items.into_iter();
 
-        for item in items {
-            // The clock guard never fires before a few interfaces went out, so
-            // an unexpected clock cannot shrink a batch to one. The budget is the
-            // task's now (50 s, renewed by every report below), so a normal
-            // project finishes in one call instead of one batch per minute.
-            if sent >= BATCH || (sent >= 5 && started.elapsed() > budget) {
+        while let Some(item) = items_iter.next() {
+            // Production has no total wall-clock cutoff: every report below
+            // renews the host's 60 s task allowance, and `last_success` resets
+            // on each saved interface. Only cancellation, a test-injected
+            // elapsed budget, or a server making no progress for 20 s leaves
+            // the rest queued for the scheduled retry.
+            let test_cutoff = self
+                .export_budget_override
+                .is_some_and(|budget| sent >= 5 && started.elapsed() > budget);
+            let stalled = self.export_budget_override.is_none()
+                && sent >= 5
+                && last_success.elapsed() > EXPORT_STALL_BUDGET;
+            if task.is_cancelled() || test_cutoff || stalled {
                 rest.push(item);
-                continue;
+                rest.extend(items_iter);
+                break;
             }
             sent += 1;
             // Renews the task's 60 s allowance. Cheap enough to do per interface:
@@ -721,14 +730,20 @@ impl ApiMocktle {
             let path = doc.get("path").and_then(Value::as_str).unwrap_or("");
             let key = format!("{method} {path}");
             match client.save_api(&doc, &cat_id, existing.get(&key).map(String::as_str)) {
-                Ok(()) => saved += 1,
+                Ok(()) => {
+                    saved += 1;
+                    last_success = Instant::now();
+                }
                 Err(first) => {
                     // A cached id can belong to a deleted or foreign category,
                     // which the server answers with a category error. Rebuild it
                     // once instead of failing the interface.
                     match rebuild_category(&client, &category, &mut categories) {
                         Some(fresh) if fresh != cat_id => match client.save_api(&doc, &fresh, None) {
-                            Ok(()) => saved += 1,
+                            Ok(()) => {
+                                saved += 1;
+                                last_success = Instant::now();
+                            }
                             Err(second) => failed.push(i18n::failed_endpoint(&key, &second.to_string())),
                         },
                         _ => failed.push(i18n::failed_endpoint(&key, &first.to_string())),
@@ -841,12 +856,12 @@ impl ApiMocktle {
         self.type_budget_override = budget;
     }
 
-    /// Overrides the export batch budget, for the tests that need a queue to
-    /// span more than one call.
+    /// Forces an elapsed cutoff so tests can observe the multi-call queue path.
     ///
-    /// Production sends a whole project in one call (50 s task budget); a test
-    /// that wants to observe the multi-batch path cannot wait for that, and
-    /// cannot make a mock server slow on demand.
+    /// Production passes `None`: a renewable task keeps one call alive while
+    /// interfaces are still succeeding, so a project drains without a timer.
+    /// A test cannot wait for a real 20 s stall, so it injects this small
+    /// elapsed budget instead.
     #[doc(hidden)]
     pub fn set_export_budget_for_tests(&mut self, budget: Option<Duration>) {
         self.export_budget_override = budget;
@@ -921,8 +936,8 @@ impl Plugin for ApiMocktle {
         }
     }
 
-    /// The host wakes the plugin every minute (`on-schedule:60`); a queued
-    /// export advances one batch per wake-up, so no clicks are needed.
+    /// The host wakes the plugin every minute (`on-schedule:60`); this is the
+    /// fallback for a queue left behind by cancellation, a stall, or a crash.
     fn handle_events(&mut self, events: &[Event], _ctx: &Invocation) {
         if events.iter().any(|event| matches!(event, Event::Scheduled)) {
             let _ = self.auto_continue();
@@ -1052,7 +1067,17 @@ impl Views for ApiMocktle {
                     Some("export-one") => {
                         let index = value.get("index").and_then(Value::as_u64).unwrap_or(u64::MAX) as usize;
                         let target = value.get("project").and_then(Value::as_str).map(str::to_owned);
-                        let result = self.export_one(ctx, index, target);
+                        let wanted = match (
+                            value.get("file").and_then(Value::as_str),
+                            value.get("path").and_then(Value::as_str),
+                            value.get("method").and_then(Value::as_str),
+                        ) {
+                            (Some(file), Some(path), Some(method)) => {
+                                Some((file.to_owned(), path.to_owned(), method.to_owned()))
+                            }
+                            _ => None,
+                        };
+                        let result = self.export_one(ctx, index, target, wanted);
                         self.report(result);
                     }
                     Some("projects") => {
@@ -1077,13 +1102,63 @@ impl Views for ApiMocktle {
                     }
                     Some("open") => {
                         let index = value.get("index").and_then(Value::as_u64).unwrap_or(u64::MAX) as usize;
-                        if let Some(project) = ctx.project()
+                        // Prefer the location of the exact row the user clicked.
+                        // The page's `line` is 1-based for display; the host
+                        // takes a 0-based line. Falling back to the cached scan
+                        // keeps older pages and tests working.
+                        let direct = match (
+                            value.get("file").and_then(Value::as_str),
+                            value.get("line").and_then(Value::as_u64),
+                            value.get("col").and_then(Value::as_u64),
+                        ) {
+                            (Some(file), Some(line), Some(col)) => {
+                                Some((file.to_owned(), line.saturating_sub(1) as u32, col as u32))
+                            }
+                            _ => None,
+                        };
+                        let location = direct.or_else(|| {
                             // Only a file and a position are needed; resolving
                             // the DTO closure for this would be wasted reads.
-                            && let Ok(scanned) = self.routes_for_display(&project)
-                            && let Some(endpoint) = scanned.endpoints.get(index)
-                        {
-                            let _ = host::open_location(&endpoint.file, endpoint.line, endpoint.col);
+                            let project = ctx.project()?;
+                            let scanned = self.routes_for_display(&project).ok()?;
+                            let endpoint = scanned.endpoints.get(index)?;
+                            Some((endpoint.file.clone(), endpoint.line, endpoint.col))
+                        });
+                        match location {
+                            Some((file, line, col)) => {
+                                match host::open_location(&file, line, col) {
+                                    Err(err) => {
+                                        host::log(
+                                            LogLevel::Warn,
+                                            &format!(
+                                                "ApiMocktle: 跳到源码失败 {}:{}:{}：{err}",
+                                                file,
+                                                line + 1,
+                                                col + 1
+                                            ),
+                                        );
+                                        post(json!({
+                                            "op": "toast",
+                                            "text": i18n::open_failed(&err.to_string()),
+                                            "ok": false,
+                                        }));
+                                    }
+                                    Ok(()) => host::log(
+                                        LogLevel::Info,
+                                        &format!(
+                                            "ApiMocktle: 已请求跳到源码 {}:{}:{}",
+                                            file,
+                                            line + 1,
+                                            col + 1
+                                        ),
+                                    ),
+                                }
+                            }
+                            None => {
+                                let text = i18n::ENDPOINT_GONE.get(i18n::lang());
+                                host::log(LogLevel::Warn, "ApiMocktle: 跳到源码失败：找不到当前页面对应的接口，请重新扫描");
+                                post(json!({ "op": "toast", "text": text, "ok": false }));
+                            }
                         }
                     }
                     _ => {}
@@ -1116,14 +1191,30 @@ impl ApiMocktle {
         }
     }
 
-    fn export_one(&mut self, ctx: &Invocation, index: usize, target: Option<String>) -> Result<String, Error> {
+    fn export_one(
+        &mut self,
+        ctx: &Invocation,
+        index: usize,
+        target: Option<String>,
+        wanted: Option<(String, String, String)>,
+    ) -> Result<String, Error> {
         // The dashboard's per-endpoint sync writes the same documents
         // `export-project` does, so it needs the same refusal: a partial graph
         // here would overwrite one correct document with a poorer one.
         let (scanned, _project) = self.scan_for_export(ctx, None)?;
-        let endpoint = scanned
-            .endpoints
-            .get(index)
+        // Prefer the row's own file/path/method: if the project was rescanned
+        // between the page rendering and this click, the old array index can
+        // point at a different endpoint. Fall back to the index for old pages.
+        let endpoint = wanted
+            .as_ref()
+            .and_then(|(file, path, method)| {
+                scanned.endpoints.iter().find(|e| {
+                    &e.file == file
+                        && &e.path == path
+                        && e.method.as_deref().unwrap_or("ANY") == method.as_str()
+                })
+            })
+            .or_else(|| scanned.endpoints.get(index))
             .cloned()
             .ok_or_else(|| Error::Invalid(i18n::ENDPOINT_GONE.get(i18n::lang()).into()))?;
         self.export_single(ctx, &endpoint, &scanned, target)
@@ -1402,6 +1493,7 @@ public class UserController {
             assert!(item["framework"].is_string(), "framework: {item}");
             assert!(item["file"].is_string(), "file: {item}");
             assert!(item["line"].is_number(), "line: {item}");
+            assert!(item["col"].is_number(), "col: {item}");
             assert!(item["params"].is_array(), "params: {item}");
             // `body` is the request body's type name — a string or null. The
             // page never renders DTO fields, which is why the closure is skipped.
@@ -1428,7 +1520,7 @@ public class UserController {
         assert_eq!(err.to_string(), "先打开一个项目", "no variant prefix leaks in");
 
         // `export_one`, reached by the dashboard's "sync this one".
-        let err = plugin.export_one(&host.invocation(), 0, None).unwrap_err();
+        let err = plugin.export_one(&host.invocation(), 0, None, None).unwrap_err();
         assert_eq!(err.to_string(), "先打开一个项目", "same message from the single export");
     }
 
@@ -1594,9 +1686,9 @@ public class UserController {
         host::storage::set(QUEUE_KEY, &queue.to_string()).unwrap();
 
         let mut plugin = ApiMocktle::default();
-        // Production sends a whole project in one call (50 s task budget), so the
-        // cross-call behaviour only shows up when a batch stops early. A budget
-        // spent from the start does that deterministically.
+        // Production drains a whole project in one renewable task call; the
+        // cross-call behaviour only shows up when the loop stops early. A
+        // test-injected budget spent from the start does that deterministically.
         plugin.set_export_budget_for_tests(Some(Duration::ZERO));
         // The first wake-up posts the batch the queue was built for.
         plugin.handle_events(&[Event::Scheduled], &host.invocation());
@@ -1722,6 +1814,29 @@ public class UserController {
         assert!(!host.status_items().contains_key("sync"), "no pause is reported");
         let saved = host.requests().iter().filter(|r| r.url.contains("/api/interface/save")).count();
         assert_eq!(saved, 201, "every queued interface went out exactly once");
+    }
+
+    #[test]
+    fn a_whole_queue_drains_in_one_call_without_a_test_budget() {
+        let host = host();
+        let items: Vec<Value> = (0..250)
+            .map(|i| json!({ "cat": "UserController", "doc": { "method": "GET", "path": format!("/api/items/{i}") } }))
+            .collect();
+        let queue = json!({
+            "base": "http://localhost:4000",
+            "auth": fingerprint("secret-token"),
+            "project_id": "p1",
+            "items": items,
+        });
+        host::storage::set(QUEUE_KEY, &queue.to_string()).unwrap();
+
+        let mut plugin = ApiMocktle::default();
+        plugin.handle_events(&[Event::Scheduled], &host.invocation());
+
+        assert!(host::storage::get(QUEUE_KEY).unwrap().is_none(), "no artificial batch cap or elapsed cutoff in production");
+        assert!(!host.status_items().contains_key("sync"), "a finished queue leaves no sync item");
+        let saved = host.requests().iter().filter(|r| r.url.contains("/api/interface/save")).count();
+        assert_eq!(saved, 250, "every queued interface is sent in the same call");
     }
 
     /// Starting a new export retires the pause notice and the queue that caused
@@ -1919,6 +2034,74 @@ public class UploadController {
         // that a real position came through rather than the 0/0 default.
         assert!(*line > 0, "the annotation's line, not 0: {line}");
         assert!(*col > 0, "the annotation's column, not 0: {col}");
+    }
+
+    #[test]
+    fn go_to_source_uses_the_clicked_location_even_with_a_stale_index() {
+        let host = host();
+        let mut plugin = ApiMocktle::default();
+        plugin
+            .handle(
+                VIEW,
+                ViewEvent::Message(
+                    json!({
+                        "op": "open",
+                        "index": 9999,
+                        "file": "/proj/src/UserController.java",
+                        "line": 12,
+                        "col": 6,
+                    })
+                    .to_string(),
+                ),
+                &host.invocation(),
+            )
+            .expect("the open message must not fail");
+
+        let opened = host.opened_locations();
+        assert_eq!(opened.len(), 1, "one jump was requested: {opened:?}");
+        let (path, line, col) = &opened[0];
+        assert!(path.ends_with("UserController.java"), "the clicked row's file: {path}");
+        assert_eq!((*line, *col), (11, 6), "1-based page line becomes the host's 0-based line");
+    }
+
+    #[test]
+    fn export_one_uses_the_clicked_row_even_with_a_stale_index() {
+        let host = host();
+        let mut plugin = ApiMocktle::default();
+        plugin
+            .handle(
+                VIEW,
+                ViewEvent::Message(
+                    json!({
+                        "op": "export-one",
+                        "index": 9999,
+                        "file": "/proj/src/UserController.java",
+                        "path": "/api/users/create",
+                        "method": "POST",
+                        "project": "p1",
+                    })
+                    .to_string(),
+                ),
+                &host.invocation(),
+            )
+            .expect("the export-one message must not fail");
+
+        let requests = host.requests();
+        let saves: Vec<_> = requests.iter().filter(|r| r.url.contains("/api/interface/save")).collect();
+        assert_eq!(saves.len(), 1, "the clicked row is exported once");
+        let body = String::from_utf8(saves[0].body.clone().expect("save body")).unwrap();
+        let doc: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(doc["method"], "POST");
+        assert_eq!(doc["path"], "/api/users/create");
+
+        let toasts: Vec<Value> = host
+            .view_messages()
+            .into_iter()
+            .filter_map(|(_, payload)| serde_json::from_str::<Value>(&payload).ok())
+            .filter(|payload| payload["op"] == "toast")
+            .collect();
+        let toast = toasts.last().expect("the page was told the outcome");
+        assert_eq!(toast["ok"], true, "the sync succeeded: {toast}");
     }
 
     #[test]

@@ -23,7 +23,7 @@ reimplementation on OpenIDEA's own capabilities: the semantics are kept, the imp
 
 | IntelliJ plugin | This plugin |
 | - | - |
-| Java PSI + type resolution | Hand-written lexer + structural parser (`src/java.rs`, `src/spring.rs`) |
+| Java PSI + type resolution | tree-sitter Java/Kotlin grammars + shared route/DTO rules (`src/syntax/`, `src/spring.rs`) |
 | ToolWindow (Swing / JBList) | `[[contributes.views]]` + sandboxed HTML view (`postMessage`) |
 | AnAction / context menu | `[[contributes.commands]]` + `[[contributes.menus]]` |
 | PersistentStateComponent | `host::storage` + `[[contributes.settings]]` |
@@ -89,6 +89,17 @@ request.
 Package File…**. After upgrading, use **Reload** on the plugin page — a full IDE restart is not needed.
 
 ### Linking during development
+
+The component bundles tree-sitter's Java and Kotlin C parsers. The C sources need a
+`wasm32-wasip2` cross-compiler; `script/package.ps1` accepts any one of:
+
+- `WASI_SDK_PATH` pointing at wasi-sdk 35 (uses its `clang.exe` and `llvm-ar.exe`);
+- `ZIG_PATH` pointing at Zig 0.17.1's `zig.exe` (the checked-in `script/zig-cc.cmd` /
+  `script/zig-ar.cmd` wrappers pin the wasm32-wasi target);
+- explicit `CC_wasm32_wasip2` and `AR_wasm32_wasip2`.
+
+Direct `cargo build` needs the same `CC_wasm32_wasip2` / `AR_wasm32_wasip2` environment
+variables; `pwsh script/package.ps1` derives them for its own build process.
 
 ```sh
 rustup target add wasm32-wasip2
@@ -259,12 +270,14 @@ is no switch for a single shared category.
 
 One click is enough to export. Sending opens its own background task (the IDE's task area shows
 "ApiMocktle: syncing endpoints" with progress), which raises the call from the host's 5 s to 60 s and renews it once
-per interface sent — so a batch is bounded by **50 seconds**, not by a number of interfaces: at the measured ~7.7 ms
-per interface, three thousand of them go out in about 30 seconds and a whole project finishes in one click. Only a
-server slow enough to exceed 50 s leaves a remainder, and that is queued and advanced one batch per minute through
-`on-schedule:60` while the status bar shows "Syncing · N left"; a notification appears when everything is done.
+per interface sent. There is no total time or interface cap: the loop keeps going until the **whole queue** has been
+sent, so a slow but healthy server simply takes longer and still finishes in the same click.
 
-To push the next batch immediately, click **Continue now** in the notification or run
+Only cancellation, a dead server making no successful save for 20 seconds, or an interrupted call leaves a remainder.
+That remainder stays in plugin storage; the status bar shows "Syncing · N left", `on-schedule:60` retries it in the
+background as a fallback, and a notification appears when everything is done.
+
+To retry a remaining queue immediately, click **Continue now** in the notification or run
 *ApiMocktle: Continue Syncing Remaining Endpoints*. The queue lives in plugin storage, survives closing the window,
 and resumes after an IDE restart.
 
@@ -354,10 +367,12 @@ Rebuild and re-grant afterwards. This is the host's capability model, not a choi
 
 | File | Purpose |
 | - | - |
-| `src/java.rs` | Java/Kotlin lexer: identifiers, strings, comments, bracket matching, UTF-16 positions |
-| `src/spring.rs` | Structural parsing: classes/methods/fields/parameters/annotations → `RawEndpoint` |
+| `src/syntax/{java,kotlin}.rs` | tree-sitter adapters: Java/Kotlin syntax trees → shared `FileModel` |
+| `src/syntax/common.rs` | Shared annotation-argument, string-literal and doc-comment helpers |
+| `src/spring.rs` | Shared model + language-neutral route/parameter/summary rules; `Language` dispatch |
+| `src/text.rs` | UTF-16 `LineIndex` for byte offsets → 0-based line + column |
 | `src/model.rs` | Endpoint model, generic splitting, JSON Schema generation |
-| `src/scan.rs` | Project scan: text search → parsing → DTO transitive closure (project sources + dependency jars) |
+| `src/scan.rs` | Project scan: text search → parsing → DTO transitive closure + Spring Cloud module labels (`pom.xml` artifactId / directory fallback) |
 | `src/deps.rs` | Dependency-jar resolution: POM tree → local-repository jar → class definitions, with caching and read budgets |
 | `src/classfile.rs` | `.class` parsing: fields, generic `Signature`, superclass and type parameters |
 | `src/zip.rs` | Minimal ZIP reading for jars (central directory + stored/deflate entries) |
@@ -369,7 +384,7 @@ Rebuild and re-grant afterwards. This is the host's capability model, not a choi
 ## Tests
 
 ```sh
-cargo test                      # 115 tests: parsing, schema, ZIP/class, POM, route constants, the type index, the scan budget, refusing an export on a DTO deadline, YApi encoding, queue, i18n, and the end-to-end path
+cargo test                      # 197 tests: parsing, schema, ZIP/class, POM, route constants, the type index, the scan budget, refusing an export on a DTO deadline, YApi encoding, queue, i18n, and the end-to-end path
 node script/check-pages.mjs     # the dashboard's real rendering in both languages (cargo test cannot run JS)
 pwsh script/package.ps1         # rebuild the component and pack it (including icons/ and locales/)
 ```

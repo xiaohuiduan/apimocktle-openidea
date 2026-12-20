@@ -60,9 +60,18 @@
   main { flex: 1; display: flex; min-height: 0; }
   #list { flex: 1.05; overflow: auto; margin: 0; padding: 4px 0; list-style: none; border-right: 1px solid var(--line); min-width: 0; }
   #list .group {
+    display: flex; align-items: baseline; gap: 6px;
     padding: 8px 10px 4px; color: var(--fg-dim); font-size: 11px; letter-spacing: .04em;
-    text-transform: uppercase; position: sticky; top: 0; background: var(--bg); z-index: 1;
+    position: sticky; top: 0; background: var(--bg); z-index: 1;
   }
+  /* The controller under a module: same family, no sticky band, indented so the
+     two levels read apart at a glance. */
+  #list .subgroup {
+    display: flex; align-items: baseline; gap: 6px;
+    padding: 6px 10px 3px 20px; color: var(--fg); font-size: 11px; letter-spacing: .02em;
+    opacity: .72;
+  }
+  #list .module-tag { color: var(--fg-dim); font-size: 10px; letter-spacing: 0; opacity: .9; white-space: nowrap; }
   .row { display: flex; gap: 8px; align-items: baseline; padding: 5px 10px; cursor: pointer; border-left: 2px solid transparent; }
   .row:hover { background: var(--bg-row); }
   .row.sel { background: var(--bg-row); border-left-color: var(--accent); }
@@ -268,10 +277,19 @@
       '<button data-act="open">' + esc(T("open")) + '</button>' +
       '<button class="primary" data-act="export">' + esc(T("exportOne")) + '</button></div>');
     detail.innerHTML = out.join("");
-    detail.querySelector('[data-act="open"]').onclick = () => send({ op: "open", index });
+    // Send the source location with the index: the editor jump must use the
+    // endpoint the user clicked, not whatever index happens to sit in a newer
+    // scan. `line` is 1-based for display; the plugin converts it back to the
+    // host's 0-based line. The index stays as a fallback for older payloads.
+    detail.querySelector('[data-act="open"]').onclick = () => send({
+      op: "open", index, file: item.file, line: item.line, col: item.col || 0,
+    });
     detail.querySelector('[data-act="export"]').onclick = () => {
       say("syncOne", [item.method, item.path]);
-      send({ op: "export-one", index, project: target() });
+      send({
+        op: "export-one", index, file: item.file, path: item.path,
+        method: (item.method || "ANY").toUpperCase(), project: target(),
+      });
     };
   };
 
@@ -279,44 +297,72 @@
     const needle = $("q").value.trim().toLowerCase();
     const shown = [];
     items.forEach((item, index) => {
-      const hay = (item.path + " " + item.summary + " " + item.handler + " " + item.method).toLowerCase();
+      const hay = (item.path + " " + item.summary + " " + item.handler + " " + item.method + " " + (item.module || "") + " " + (item.projectModule || "")).toLowerCase();
       if (!needle || hay.includes(needle)) shown.push([index, item]);
     });
     count.textContent = shown.length + " / " + items.length;
     if (!shown.length) { list.innerHTML = '<li class="group">' + esc(T("noEndpoints")) + '</li>'; return; }
 
-    // One section per controller, wherever its routes sit in the sorted list.
-    const order = [];
-    const byClass = new Map();
+    // Two levels: the module a route belongs to, then the controller as the
+    // project names it (`@Api(tags)` when it declares one, else the class name).
+    // The project module (Maven artifactId) is shown beside the controller so
+    // Spring Cloud services with identical routes stay distinguishable.
+    // Path order is preserved inside each controller, and the two label levels are
+    // sorted so a reader can scan them.
+    const modules = new Map();
     for (const [index, item] of shown) {
-      const name = item["class"] || T("other");
-      let bucket = byClass.get(name);
-      if (!bucket) { bucket = []; byClass.set(name, bucket); order.push(name); }
-      bucket.push([index, item]);
+      const module = item.module || "";
+      const projectModule = item.projectModule || "";
+      const controller = item.display || item["class"] || T("other");
+      let groups = modules.get(module);
+      if (!groups) { groups = new Map(); modules.set(module, groups); }
+      const identity = [projectModule, item.file || "", item["class"] || controller].join("\u0000");
+      let bucket = groups.get(identity);
+      if (!bucket) { bucket = { controller, projectModule, rows: [] }; groups.set(identity, bucket); }
+      bucket.rows.push([index, item]);
     }
-    order.sort((a, b) => a.localeCompare(b));
+    const moduleNames = [...modules.keys()].sort((a, b) => a.localeCompare(b));
 
     const frag = document.createDocumentFragment();
-    for (const name of order) {
-      const head = document.createElement("li");
-      head.className = "group";
-      head.textContent = name;
-      frag.appendChild(head);
-      for (const [index, item] of byClass.get(name)) {
-        const row = document.createElement("li");
-        row.className = "row" + (index === selected ? " sel" : "");
-        const verb = document.createElement("span");
-        verb.className = "verb " + (item.method || "ANY").toUpperCase();
-        verb.textContent = (item.method || "ANY").toUpperCase();
-        const path = document.createElement("span");
-        path.className = "path";
-        path.textContent = item.path;
-        const note = document.createElement("span");
-        note.className = "note";
-        note.textContent = item.summary || "";
-        row.append(verb, path, note);
-        row.onclick = () => { selected = index; renderList(); renderDetail(item, index); };
-        frag.appendChild(row);
+    for (const module of moduleNames) {
+      // A project without packages leaves one anonymous group; skip its heading so
+      // the list is not topped by an empty band.
+      if (module) {
+        const groupHead = document.createElement("li");
+        groupHead.className = "group";
+        groupHead.textContent = module;
+        frag.appendChild(groupHead);
+      }
+      const groups = modules.get(module);
+      const controllers = [...groups.values()].sort((a, b) =>
+        a.controller.localeCompare(b.controller) || a.projectModule.localeCompare(b.projectModule));
+      for (const bucket of controllers) {
+        const head = document.createElement("li");
+        head.className = module ? "subgroup" : "group";
+        head.textContent = bucket.controller;
+        if (bucket.projectModule) {
+          const tag = document.createElement("span");
+          tag.className = "module-tag";
+          tag.textContent = bucket.projectModule;
+          head.appendChild(tag);
+        }
+        frag.appendChild(head);
+        for (const [index, item] of bucket.rows) {
+          const row = document.createElement("li");
+          row.className = "row" + (index === selected ? " sel" : "");
+          const verb = document.createElement("span");
+          verb.className = "verb " + (item.method || "ANY").toUpperCase();
+          verb.textContent = (item.method || "ANY").toUpperCase();
+          const path = document.createElement("span");
+          path.className = "path";
+          path.textContent = item.path;
+          const note = document.createElement("span");
+          note.className = "note";
+          note.textContent = item.summary || "";
+          row.append(verb, path, note);
+          row.onclick = () => { selected = index; renderList(); renderDetail(item, index); };
+          frag.appendChild(row);
+        }
       }
     }
     list.replaceChildren(frag);

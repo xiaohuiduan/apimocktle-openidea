@@ -100,8 +100,8 @@ pub const PAUSE_TOOLTIP: Text = Text::new(
 );
 pub const CONTINUE_NOW: Text = Text::new("Continue now", "立即继续");
 pub const SYNC_LEFT_TOOLTIP: Text = Text::new(
-    "OpenIDEA allows 5 seconds per call; the remaining endpoints resume automatically every minute and a notice appears when they are done",
-    "OpenIDEA 限时单次调用 5 秒，剩余接口每分钟自动续传，完成后会提示",
+    "Remaining endpoints are queued; click Continue now or wait for the scheduled retry. A notice appears when they are done",
+    "剩余接口已保留，可点「立即继续」，空闲时也会自动续传，完成后会提示",
 );
 pub const BACKGROUND_DONE: Text =
     Text::new("Background sync finished; every endpoint is synced.", "后台续传完成，接口已全部同步。");
@@ -236,15 +236,20 @@ pub fn export_partial(saved: usize, left: usize, failed_note: &str) -> String {
     match lang() {
         Lang::En => format!(
             "Synced {saved}, {left} left.{failed_note}\n\
-             OpenIDEA allows about 5 seconds per plugin call; the remaining endpoints resume \
-             automatically every minute, so they finish on their own. To push the next batch now, \
-             click Continue now."
+             Export stopped before the queue drained. The remaining endpoints are still queued: \
+             click Continue now to retry, or leave the IDE idle for the automatic retry."
         ),
         Lang::Zh => format!(
             "已同步 {saved} 个，还剩 {left} 个没发完。{failed_note}\n\
-             OpenIDEA 对单次插件调用限时约 5 秒，剩下的接口每分钟会自动续传，不用管也会走完；\
-             想马上推下一批就点「立即继续」。"
+             队列还没传完，剩余接口已保留：可点「立即继续」，或空闲等待自动续传。"
         ),
+    }
+}
+
+pub fn open_failed(error: &str) -> String {
+    match lang() {
+        Lang::En => format!("Could not go to source: {error}"),
+        Lang::Zh => format!("无法跳到源码：{error}"),
     }
 }
 

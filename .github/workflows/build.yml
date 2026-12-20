@@ -1,0 +1,83 @@
+name: build
+
+# Tests the plugin, builds the WASM component and packages installable zip on
+# every push to main and every v* tag. The recipe is the repository's own
+# (`script/package.ps1`), so a local build and CI run the same commands.
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust 1.94.0
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.94.0 --profile minimal
+          rustup default 1.94.0
+          rustup target add wasm32-wasip2 --toolchain 1.94.0
+          rustc --version
+          cargo --version
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install Zig 0.17.1 for the C parsers
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $zip = Join-Path $env:RUNNER_TEMP 'zig-x86_64-windows-0.17.1.zip'
+          $dir = Join-Path $env:RUNNER_TEMP 'zig-0.17.1'
+          Invoke-WebRequest -Uri 'https://ziglang.org/download/0.17.1/zig-x86_64-windows-0.17.1.zip' -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath $dir -Force
+          $zig = (Get-ChildItem $dir -Recurse -Filter zig.exe | Select-Object -First 1).FullName
+          if (-not $zig) { throw 'zig.exe not found in the downloaded archive' }
+          [System.IO.File]::AppendAllText($env:GITHUB_ENV, "ZIG_PATH=$zig`n")
+          & $zig version
+
+      - name: Run Rust tests
+        run: cargo test --locked
+
+      - name: Check the dashboard page
+        run: node script/check-pages.mjs
+
+      - name: Build the installable package
+        shell: pwsh
+        run: pwsh -NoProfile -File script/package.ps1
+
+      - name: Report the artifact
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash 'dist/plugin.wasm' -Algorithm SHA256).Hash.ToLower()
+          $size = (Get-Item 'dist/plugin.wasm').Length
+          $zip = Get-ChildItem 'dist/apimocktle-openidea-*.zip' | Select-Object -First 1
+          if (-not $zip) { throw 'no package zip was produced' }
+          $zipHash = (Get-FileHash $zip.FullName -Algorithm SHA256).Hash.ToLower()
+          Write-Host "component : $hash  ($size bytes)"
+          Write-Host "package   : $zipHash  ($($zip.Length) bytes)"
+          "| artifact | sha256 | bytes |" >> $env:GITHUB_STEP_SUMMARY
+          "| --- | --- | --- |" >> $env:GITHUB_STEP_SUMMARY
+          "| ``dist/plugin.wasm`` | ``$hash`` | $size |" >> $env:GITHUB_STEP_SUMMARY
+          "| ``$($zip.Name)`` | ``$zipHash`` | $($zip.Length) |" >> $env:GITHUB_STEP_SUMMARY
+          "| source commit | ``${{ github.sha }}`` | |" >> $env:GITHUB_STEP_SUMMARY
+          "| rustc | 1.94.0 | |" >> $env:GITHUB_STEP_SUMMARY
+          "| runner | windows-2022 | |" >> $env:GITHUB_STEP_SUMMARY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apimocktle-openidea-${{ github.sha }}
+          path: |
+            dist/plugin.wasm
+            dist/apimocktle-openidea-*.zip
+          if-no-files-found: error

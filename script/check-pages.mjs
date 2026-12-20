@@ -41,7 +41,12 @@ function renderPage(startJson, navigatorLanguage = "en-US") {
     className: "",
     children: [],
     addEventListener() {},
-    querySelector: () => ({ set onclick(_) {} }),
+    querySelector(selector) {
+      // Keep the assigned handler so tests can click detail-panel buttons.
+      if (!this.queries) this.queries = new Map();
+      if (!this.queries.has(selector)) this.queries.set(selector, {});
+      return this.queries.get(selector);
+    },
     append(...nodes) {
       this.children.push(...nodes);
     },
@@ -130,9 +135,13 @@ const item = (extra = {}) => ({
   summary: "list",
   handler: "UserController#list",
   class: "UserController",
+  display: "\u7528\u6237\u7ba1\u7406",
+  module: "user",
+  projectModule: "user-service",
   framework: "Spring",
   file: "/proj/src/UserController.java",
   line: 7,
+  col: 5,
   params: ["q"],
   body: null,
   ...extra,
@@ -153,7 +162,10 @@ function expectMessages(locale, expected) {
   // `items`: the scan result, which fills the list and the footer.
   send({ op: "items", items: [item()], count: 1, files: 1, truncated: false, configured: true });
   check(text("cfg") === expected.configured, `${label}: pill is ${JSON.stringify(expected.configured)}, got ${JSON.stringify(text("cfg"))}`);
-  check(markup("list").includes("UserController"), `${label}: the controller groups the list, got ${JSON.stringify(markup("list"))}`);
+  // Two levels: the module band, then the controller's own label. The class name
+  // stays in the detail pane (the source jump is keyed by it), not in the heading.
+  check(markup("list").includes("user"), `${label}: the module groups the list, got ${JSON.stringify(markup("list"))}`);
+  check(markup("list").includes("\u7528\u6237\u7ba1\u7406"), `${label}: the @Api label groups the controller, got ${JSON.stringify(markup("list"))}`);
   check(markup("list").includes("/api/users/list"), `${label}: the path is listed`);
   check(text("count") === "1 / 1", `${label}: the count is "1 / 1", got ${JSON.stringify(text("count"))}`);
   check(
@@ -260,7 +272,98 @@ console.log("  ok   the first frame reads in both languages");
 
 expectMessages("zh", ZH);
 expectMessages("en", EN);
-console.log("  ok   items / projects / toast read in both languages");
+  console.log("  ok   items / projects / toast read in both languages");
+
+// Selecting a row must render the detail panel, and its Go to source button
+// must send the original global item index, not the grouped/visual position.
+{
+  const label = "go to source";
+  const { send, elements, posted } = renderPage({ configured: true, base: "http://x", locale: "en" });
+  send({ op: "items", items: [item(), item({ path: "/api/users/create", method: "POST" })], count: 2, files: 1, truncated: false, configured: true });
+  const rows = elements.get("list").children.filter((node) => /row/.test(node.className) && node.onclick);
+  check(rows.length === 2, `${label}: both rows are selectable, got ${rows.length}`);
+  rows[1]?.onclick?.();
+  const open = elements.get("detail").querySelector('[data-act="open"]');
+  check(typeof open.onclick === "function", `${label}: detail panel binds its open button`);
+  open.onclick?.();
+  check(
+    posted.some((message) =>
+      message.op === "open" &&
+      message.index === 1 &&
+      message.file === "/proj/src/UserController.java" &&
+      message.line === 7 &&
+      message.col === 5
+    ),
+    `${label}: sends the clicked row's index and exact source location, got ${JSON.stringify(posted)}`
+  );
+  const exportOne = elements.get("detail").querySelector('[data-act="export"]');
+  check(typeof exportOne.onclick === "function", `${label}: detail panel binds its sync-one button`);
+  exportOne.onclick?.();
+  check(
+    posted.some((message) =>
+      message.op === "export-one" &&
+      message.index === 1 &&
+      message.file === "/proj/src/UserController.java" &&
+      message.path === "/api/users/create" &&
+      message.method === "POST"
+    ),
+    `${label}: Sync this one identifies the clicked endpoint, got ${JSON.stringify(posted)}`
+  );
+  elements.get("rescan").onclick?.();
+  elements.get("exportAll").onclick?.();
+  check(
+    posted.some((message) => message.op === "refresh") &&
+      posted.some((message) => message.op === "export-all"),
+    `${label}: Rescan and Export All still send their messages, got ${JSON.stringify(posted)}`
+  );
+  console.log("  ok   selecting a row and detail/toolbar buttons post the right messages");
+}
+
+// Spring Cloud: identical routes in different Maven modules must stay apart,
+// the controller heading keeps its source camelCase, and the POM/module label
+// is displayed beside it and participates in search.
+{
+  const label = "project modules";
+  const { send, elements } = renderPage({ configured: true, base: "http://x", locale: "en" });
+  const owner = item({
+    path: "/walletLog/list",
+    summary: "owner",
+    handler: "FinanceOwnerWalletLogController#list",
+    class: "FinanceOwnerWalletLogController",
+    display: "FinanceOwnerWalletLogController",
+    file: "/proj/finance-owner-wallet-log-controller/src/main/java/Owner.java",
+    projectModule: "finance-owner-wallet-log",
+  });
+  const wallet = item({
+    path: "/walletLog/list",
+    summary: "wallet",
+    handler: "FinanceWalletLogController#list",
+    class: "FinanceWalletLogController",
+    display: "FinanceWalletLogController",
+    file: "/proj/finance-wallet-log-controller/src/main/java/Wallet.java",
+    projectModule: "finance-wallet-log",
+  });
+  send({ op: "items", items: [owner, wallet], count: 2, files: 2, truncated: false, configured: true });
+  const listText = textOf(elements.get("list"));
+  check(listText.includes("FinanceOwnerWalletLogController"), `${label}: the controller keeps camelCase, got ${JSON.stringify(listText)}`);
+  check(listText.includes("FinanceWalletLogController"), `${label}: the second controller keeps camelCase`);
+  check(
+    listText.indexOf("FinanceOwnerWalletLogController") < listText.indexOf("finance-owner-wallet-log") &&
+      listText.indexOf("finance-owner-wallet-log") < listText.indexOf("FinanceWalletLogController"),
+    `${label}: each controller carries its module label, got ${JSON.stringify(listText)}`
+  );
+  const tags = elements.get("list").children.flatMap((node) =>
+    (node.children || []).filter((child) => child.className === "module-tag").map((child) => child.textContent)
+  );
+  check(tags.includes("finance-owner-wallet-log") && tags.includes("finance-wallet-log"), `${label}: module tags rendered, got ${JSON.stringify(tags)}`);
+  const css = readFileSync(PAGE, "utf8").match(/#list \.group \{[\s\S]*?\}/)?.[0] ?? "";
+  check(css.includes("#list .group") && !/text-transform\s*:\s*uppercase/.test(css), `${label}: .group no longer uppercases controller names`);
+  elements.get("q").value = "finance-owner-wallet-log";
+  send({ op: "items", items: [owner, wallet], count: 2, files: 2, truncated: false, configured: true });
+  const filtered = textOf(elements.get("list"));
+  check(filtered.includes("FinanceOwnerWalletLogController") && !filtered.includes("FinanceWalletLogController"), `${label}: search matches the module label, got ${JSON.stringify(filtered)}`);
+  console.log("  ok   project module labels keep controller names readable and searchable");
+}
 
 // `zh-CN`, `zh-TW` and `zh-Hans` are all Chinese, matching `host::locale()`.
 for (const locale of ["zh-CN", "zh-TW", "zh-Hans"]) {

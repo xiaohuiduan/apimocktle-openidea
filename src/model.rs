@@ -44,6 +44,18 @@ pub struct Endpoint {
     pub path: String,
     pub framework: String,
     pub class_name: String,
+    /// `@Api(tags = "…")` when the class declares one, else `class_name`.
+    /// Projects name their controllers readably there, so this is the label a
+    /// reader recognises; the class name stays for go-to-source and grouping.
+    pub display_name: String,
+    /// The module the endpoint belongs to: one feature level of the package, with
+    /// the project's shared prefix and structural words (`module`, `controller`,
+    /// `admin`) removed. `cn.acme.module.pay.controller` reads as `pay`.
+    pub module: String,
+    /// The project/module label shown beside the controller: the Maven
+    /// `artifactId` from the module's `pom.xml`, falling back to the module
+    /// directory before `src`. Empty for a root module without a usable POM.
+    pub project_module: String,
     pub method_name: String,
     pub package: String,
     /// Absolute path inside the project.

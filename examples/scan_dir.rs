@@ -41,7 +41,8 @@ fn main() {
     let mut frameworks = std::collections::BTreeMap::new();
     for file in &files {
         let Ok(src) = std::fs::read_to_string(file) else { continue };
-        let model = spring::parse(&src);
+        let Some(language) = spring::Language::from_path(&file.to_string_lossy()) else { continue };
+        let model = spring::parse(language, &src);
         let endpoints = spring::endpoints(&model, &src);
         if endpoints.is_empty() {
             continue;

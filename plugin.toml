@@ -1,6 +1,6 @@
 id = "apimocktle.openidea"
 name = "ApiMocktle"
-version = "0.3.16"
+version = "1.0.0"
 # The overview is the one text the host renders verbatim: `description` is not in
 # the host's translatable keys (`pluginText.ts`), and the details page draws it as
 # a single `<p>` with no `pre-wrap`, so HTML collapses any newline into a space —
@@ -11,7 +11,7 @@ description = "Extract HTTP endpoints from Java/Kotlin sources (Spring MVC, JAX-
 authors = ["ApiMocktle"]
 license = "Apache-2.0"
 homepage = "https://github.com/xiaohuiduan/apimocktle-openidea"
-change-notes = "0.3.16 — 修多级嵌套类型（Outer.Middle.Request）。之前只处理最末一个边界，导致两类错误：import 两级嵌套后用裸名时，后一个控制器拿到了前一个的字段（写错文档比清空更糟）；全限定写法则变成空对象。现在统一按「包 + 最外层类 + 完整成员路径」处理：以第一个首字母大写的段落为包边界，别名规范化与文件定位共用同一套规则，文件按最外层类名而非最后一段命名。新增 3 个场景（直接 import、全限定、两个同名 Outer.java），两个同名 DTO 都可达且请求响应都校验，175 个用例全绿。"
+change-notes = "1.0.0 — Java 与 Kotlin 源码解析整体迁移到 tree-sitter（tree-sitter-java 0.23.5、tree-sitter-kotlin-ng 1.1.0），旧手写词法与结构解析代码已删除；路由、参数、Swagger 摘要、嵌套类型、路由常量与 DTO Schema 契约保持不变。仪表盘控制器标题旁显示 Spring Cloud 模块标签（模块 pom.xml 的 artifactId 优先，目录名兜底），类名与方法名保留源码原始驼峰大小写，跨模块同名控制器不再合并；模块标签参与搜索与分组。导出改为单次后台任务内持续发送，整个队列发完才返回，期间由每项进度报告续期宿主任务预算，只有取消或连续 20 秒没有成功保存才留给后台续传；跳到源码与「同步这一个」改为按当前点击行的精确位置/标识定位，失败会在状态栏与日志中给出原因。构建 wasm 组件需要 Zig 0.17.1 或 wasi-sdk 35，详见 README。当前 197 项测试全部通过。"
 categories = ["frameworks", "tools"]
 icon = "icons/apimocktle.svg"
 engines.openidea = "^1.14"

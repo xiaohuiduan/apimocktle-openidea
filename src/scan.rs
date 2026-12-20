@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use openidea_plugin::{Error, Project, TextQuery};
 use serde_json::Value;
 
-use crate::java::{LineIndex, lex};
+use crate::text::LineIndex;
 use crate::model::{Endpoint, FieldSpec, ParamSpec, ResolvedClass, simple_name, split_type};
 use crate::spring::{self, ParamKind};
 
@@ -775,7 +775,8 @@ pub fn scan_with_progress(
             Err(_) => continue,
         };
         files += 1;
-        let model = spring::parse(&src);
+        let Some(language) = spring::Language::from_path(path) else { continue };
+        let model = spring::parse(language, &src);
         let file_hints = hints.entry(path.clone()).or_default();
         for import in &model.imports {
             if let Some(package) = import.strip_suffix(".*") {
@@ -805,6 +806,11 @@ pub fn scan_with_progress(
         sources.insert(path.clone(), src.clone());
         parsed.push((path.clone(), src, model));
     }
+    // Every constant is known now, so a chain that spans files can settle. The
+    // per-file fold could not: `PREFIX = RpcConstants.INFRA_PREFIX + "/x"` was
+    // folded before `RpcConstants` had been read.
+    constants.fold_with(project, options, &mut types);
+
     // The controller pass owns the first half of the bar; mark it finished so a
     // route-only scan (no closure to follow) does not appear stuck at 50%. The
     // half is `controller_total * 2`, so reaching it means "controllers done".
@@ -819,11 +825,9 @@ pub fn scan_with_progress(
         // writing it, so the constant is substituted before the routes are
         // built; otherwise every method of the controller shares path `/`.
         constants.resolve_in(project, options, &mut types, &mut model);
-        let lexed = lex(&src);
         let mut index = LineIndex::new(&src);
         for raw in spring::endpoints(&model, &src) {
-            let byte = lexed.toks.get(raw.at).map_or(0, |t| t.start);
-            let (line, col) = index.of(byte);
+            let (line, col) = index.of(raw.at);
             let params: Vec<(ParamSpec, ParamKind)> = raw
                 .params
                 .iter()
@@ -844,6 +848,9 @@ pub fn scan_with_progress(
                 path: raw.path.clone(),
                 framework: raw.framework.to_owned(),
                 class_name: raw.class_name.clone(),
+                display_name: raw.display_name.clone(),
+                module: String::new(),
+                project_module: String::new(),
                 method_name: raw.method_name.clone(),
                 package: raw.package.clone(),
                 file: path.clone(),
@@ -862,7 +869,28 @@ pub fn scan_with_progress(
     }
 
     endpoints.sort_by(|a, b| a.path.cmp(&b.path).then(a.method.cmp(&b.method)));
-    endpoints.dedup_by(|a, b| a.key() == b.key() && a.class_name == b.class_name);
+    endpoints.dedup_by(|a, b| {
+        a.key() == b.key()
+            && a.class_name == b.class_name
+            && a.package == b.package
+            && a.file == b.file
+    });
+    // The module label is the package with the project's shared prefix removed:
+    // `cn.iocoder.yudao.module.pay.controller` reads as `pay` when every controller
+    // shares `cn.iocoder.yudao.module`, which is how a reader names the feature.
+    let shared = shared_package_prefix(&endpoints);
+    let root = project.root().unwrap_or_default();
+    let mut module_labels: HashMap<String, String> = HashMap::new();
+    for endpoint in &mut endpoints {
+        endpoint.module = module_of(&endpoint.package, &shared);
+        endpoint.project_module = if root.is_empty() {
+            String::new()
+        } else {
+            project_module_dir(&root, &endpoint.file)
+                .map(|dir| project_module_label(project, &root, &dir, &mut module_labels))
+                .unwrap_or_default()
+        };
+    }
 
     // `resolve_dto: false` is a route-only scan by construction: it produces no
     // DTO graph at all, so there is no partial graph to warn about. Export never
@@ -968,6 +996,204 @@ struct Consts {
 
 impl Consts {
     fn absorb(&mut self, model: &spring::FileModel) {
+        self.absorb_raw(model);
+        self.fold();
+    }
+
+    /// A qualified constant written in an expression, resolved through the
+    /// class table: `RpcConstants.INFRA_PREFIX` → `cn.acme.enums.RpcConstants.INFRA_PREFIX`.
+    fn lookup_qualified_word(&self, word: &str) -> Option<&String> {
+        let (qualifier, field) = word.rsplit_once('.')?;
+        let class = qualifier.rsplit('.').next()?;
+        let packages = self.packages.get(class)?;
+        // Ambiguous class names stay unresolved: guessing would fold to the
+        // wrong prefix, which is worse than leaving the route unsubstituted.
+        if packages.len() != 1 {
+            return None;
+        }
+        let package = packages.iter().next()?;
+        self.values
+            .get(&format!("{package}.{class}.{field}"))
+    }
+
+    /// Replaces every value that is still an expression with the literal it
+    /// denotes, as far as the values known right now allow.
+    ///
+    /// `String PREFIX = RpcConstants.INFRA_PREFIX + "/api-access-log"` only
+    /// becomes a usable route prefix once `INFRA_PREFIX` is itself known, and
+    /// that one may be `RPC_API_PREFIX + "/infra"`. Folding repeatedly settles a
+    /// chain of any depth; the pass count is bounded so a cycle cannot spin.
+    pub fn fold(&mut self) {
+        self.fold_values();
+    }
+
+    /// Folds, reading the classes a value names when they are not known yet.
+    ///
+    /// `fold` alone can only use what the controller pass happened to absorb. A
+    /// constants class lives in its own file and is never a controller, so it has
+    /// to be pulled in on demand — exactly like a DTO is.
+    #[allow(clippy::too_many_arguments)]
+    fn fold_with(
+        &mut self,
+        project: &Project,
+        options: &Options,
+        index: &mut TypeIndex,
+    ) {
+        for _ in 0..4 {
+            self.fold_values();
+            // Whatever still names an unknown class gets that class read.
+            let pending: Vec<String> = self
+                .values
+                .values()
+                .filter(|v| Self::is_expression(v))
+                .flat_map(|v| Self::word_refs(v))
+                .collect();
+            let mut loaded = false;
+            for word in pending {
+                if self.resolve_word(&word).is_some() {
+                    continue;
+                }
+                let Some((qualifier, _)) = word.rsplit_once('.') else { continue };
+                let class = qualifier.rsplit('.').next().unwrap_or(qualifier).to_owned();
+                if self.loaded.contains(&class) {
+                    continue;
+                }
+                self.loaded.insert(class.clone());
+                let Some(model) = load_source_for(project, options, index, &class, &class, &[]) else {
+                    continue;
+                };
+                self.absorb_raw(&model);
+                loaded = true;
+            }
+            if !loaded {
+                break;
+            }
+        }
+        self.fold_values();
+    }
+
+    /// Every dotted word inside an expression, so the caller can look up the
+    /// class each one names.
+    fn word_refs(value: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut word = String::new();
+        let mut in_string = false;
+        for c in value.chars() {
+            if c == '"' {
+                in_string = !in_string;
+                continue;
+            }
+            if in_string {
+                continue;
+            }
+            if c.is_alphanumeric() || c == '_' || c == '.' {
+                word.push(c);
+            } else if !word.is_empty() {
+                if word.contains('.') {
+                    out.push(std::mem::take(&mut word));
+                } else {
+                    word.clear();
+                }
+            }
+        }
+        if word.contains('.') {
+            out.push(word);
+        }
+        out
+    }
+
+    fn fold_values(&mut self) {
+        for _ in 0..8 {
+            let mut changed = false;
+            for key in self.values.keys().cloned().collect::<Vec<_>>() {
+                let Some(current) = self.values.get(&key).cloned() else { continue };
+                if !Self::is_expression(&current) {
+                    continue;
+                }
+                let Some(folded) = self.fold_expr(&current) else { continue };
+                if folded != current {
+                    self.values.insert(key, folded);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
+    /// Whether a stored value still has to be folded.
+    ///
+    /// A literal keeps its quotes in the source form; an expression has `+` or a
+    /// bare identifier outside quotes.
+    fn is_expression(value: &str) -> bool {
+        let trimmed = value.trim();
+        if trimmed.contains('+') {
+            return true;
+        }
+        // A bare identifier (`PREFIX`) refers to another constant.
+        !trimmed.is_empty()
+            && !trimmed.starts_with('"')
+            && trimmed
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.'))
+    }
+
+    /// Folds one expression into a literal, or `None` while a name it refers to
+    /// is still unknown.
+    fn fold_expr(&mut self, value: &str) -> Option<String> {
+        let mut out = String::new();
+        let mut pending: Option<String> = None;
+        let mut chars = value.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '"' => {
+                    if let Some(word) = pending.take() {
+                        out.push_str(&self.resolve_word(&word)?);
+                    }
+                    let mut literal = String::new();
+                    for d in chars.by_ref() {
+                        if d == '"' {
+                            break;
+                        }
+                        literal.push(d);
+                    }
+                    out.push_str(&literal);
+                }
+                '+' => {
+                    if let Some(word) = pending.take() {
+                        out.push_str(&self.resolve_word(&word)?);
+                    }
+                }
+                c if c.is_alphanumeric() || c == '_' || c == '.' => {
+                    pending.get_or_insert_with(String::new).push(c);
+                }
+                _ => {}
+            }
+        }
+        if let Some(word) = pending.take() {
+            out.push_str(&self.resolve_word(&word)?);
+        }
+        Some(out)
+    }
+
+    /// The literal a name in an expression stands for, if it is known already.
+    fn resolve_word(&self, word: &str) -> Option<String> {
+        let value = self
+            .values
+            .get(word)
+            .or_else(|| self.lookup_qualified_word(word))
+            .or_else(|| self.unique.get(word).and_then(|k| self.values.get(k)))?;
+        let trimmed = value.trim();
+        if trimmed.starts_with('"') && trimmed.ends_with('"') && !Self::is_expression(trimmed)
+        {
+            return Some(trimmed.trim_matches('"').to_owned());
+        }
+        // A value that is itself folded already reads as a plain literal.
+        (!Self::is_expression(trimmed)).then(|| trimmed.to_owned())
+    }
+
+    fn absorb_raw(&mut self, model: &spring::FileModel) {
         for class in &model.classes {
             let owner = if model.package.is_empty() {
                 class.name.clone()
@@ -1269,14 +1495,48 @@ fn resolve_anns(
 ) {
     for ann in anns {
         for arg in &mut ann.args {
-            // A literal is already the route; only an identifier reference needs
-            // substituting (`"a" + CONST` is left alone rather than guessed).
-            if !arg.strings.is_empty() || arg.idents.is_empty() {
+            // A bare literal is already the route.
+            if arg.idents.is_empty() {
                 continue;
             }
-            if let Some(value) = consts.lookup(project, options, index, &arg.idents, imports, class)
-            {
-                arg.strings.push(value);
+            // An identifier that stands alone (`@PostMapping(PATH)`) is replaced
+            // outright, which keeps the existing behaviour for the common case.
+            if arg.strings.is_empty() {
+                if let Some(value) =
+                    consts.lookup(project, options, index, &arg.idents, imports, class)
+                {
+                    arg.strings.push(value);
+                    arg.idents.clear();
+                }
+                continue;
+            }
+            // A concatenation (`USER + "/list"`, `PREFIX + "/create"`) parses into
+            // both lists, and dropping either half loses part of the route — the
+            // literal-only branch used to `continue` here, which silently turned
+            // `/api/user/list` into `/list`. Substitute each identifier and keep the
+            // literals, in source order.
+            let mut pieces: Vec<String> = Vec::new();
+            let mut resolved_all = true;
+            for ident in &arg.idents {
+                match consts.lookup(
+                    project,
+                    options,
+                    index,
+                    std::slice::from_ref(ident),
+                    imports,
+                    class,
+                ) {
+                    Some(value) => pieces.push(value),
+                    None => {
+                        resolved_all = false;
+                        break;
+                    }
+                }
+            }
+            if resolved_all {
+                pieces.extend(arg.strings.iter().cloned());
+                arg.strings = vec![pieces.concat()];
+                arg.idents.clear();
             }
         }
     }
@@ -1339,7 +1599,8 @@ fn load_source_for(
         let Ok(src) = read_file(project, &path) else {
             continue;
         };
-        let model = spring::parse(&src);
+        let Some(language) = spring::Language::from_path(&path) else { continue };
+        let model = spring::parse(language, &src);
         // The file has to declare the class under the package the qualifier
         // named; a same-named class in another package is a different type.
         if !model.classes.iter().any(|declared| declared.name == name) {
@@ -1783,6 +2044,143 @@ fn split_qualified(name: &str) -> Option<(String, String)> {
     Some((segments[..at].join("."), segments[at..].join("::")))
 }
 
+/// The package segments every controller shares.
+///
+/// Comparing whole segments, not characters: `com.acme.pay` and `com.acme.user`
+/// share `com.acme`, while a character-wise prefix would stop mid-segment.
+fn shared_package_prefix(endpoints: &[Endpoint]) -> Vec<String> {
+    let mut shared: Option<Vec<String>> = None;
+    for endpoint in endpoints {
+        let segments: Vec<String> = endpoint
+            .package
+            .split('.')
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        shared = Some(match shared {
+            None => segments,
+            Some(current) => current
+                .into_iter()
+                .zip(segments)
+                .take_while(|(a, b)| a == b)
+                .map(|(a, _)| a)
+                .collect(),
+        });
+    }
+    shared.unwrap_or_default()
+}
+
+/// The project-relative directory before the first `src` segment of `file`.
+///
+/// Spring Cloud modules normally write `<module>/src/main/java/...`; the
+/// directory before `src` names the module even when every service uses the
+/// same package layout. An empty string means the root module, while `None`
+/// means `file` is outside `root` or has no `src` segment.
+fn project_module_dir(root: &str, file: &str) -> Option<String> {
+    let root = root.replace('\\', "/");
+    let root = root.trim_end_matches('/');
+    let file = file.replace('\\', "/");
+    if root.is_empty() {
+        return None;
+    }
+    let relative = file.strip_prefix(root)?;
+    if !(relative.is_empty() || relative.starts_with('/')) {
+        return None;
+    }
+    let relative = relative.trim_start_matches('/');
+    let at = relative.split('/').position(|segment| segment == "src")?;
+    Some(relative.split('/').take(at).collect::<Vec<_>>().join("/"))
+}
+
+/// The label for a module directory: the project's own `<artifactId>` from
+/// `<module>/pom.xml` (cached per module), falling back to the module
+/// directory name for a submodule or `""` for a root module without a POM.
+fn project_module_label(
+    project: &Project,
+    root: &str,
+    dir: &str,
+    cache: &mut HashMap<String, String>,
+) -> String {
+    if let Some(label) = cache.get(dir) {
+        return label.clone();
+    }
+    let root = root.replace('\\', "/");
+    let root = root.trim_end_matches('/');
+    let pom = if dir.is_empty() {
+        format!("{root}/pom.xml")
+    } else {
+        format!("{root}/{dir}/pom.xml")
+    };
+    let mut label = read_file(project, &pom)
+        .ok()
+        .and_then(|text| crate::deps::pom_artifact(&text))
+        .unwrap_or_default();
+    if label.is_empty() && !dir.is_empty() {
+        label = dir.rsplit('/').next().unwrap_or(dir).to_owned();
+    }
+    cache.insert(dir.to_owned(), label.clone());
+    label
+}
+
+/// The feature area a package names, with the shared prefix removed.
+///
+/// Several packages: the first level after the shared prefix names the feature
+/// (`cn.acme.module.pay.controller` → `pay`). One package for the whole project:
+/// nothing is left after the prefix, so the most specific non-boilerplate segment
+/// is used instead (`com.example.pay` → `pay`, never `com`).
+fn module_of(package: &str, shared: &[String]) -> String {
+    // Package segments that describe structure rather than a feature. A Spring
+    // project writes `cn.acme.module.pay.controller.admin` and the reader thinks
+    // `pay`; the surrounding words are boilerplate.
+    let boilerplate = |s: &str| {
+        matches!(
+            s,
+            "controller"
+                | "controllers"
+                | "api"
+                | "web"
+                | "rest"
+                | "module"
+                | "modules"
+                | "admin"
+                | "app"
+                | "internal"
+                | "service"
+                | "impl"
+                | "vo"
+                | "dto"
+        )
+    };
+    let segments: Vec<&str> = package.split('.').filter(|s| !s.is_empty()).collect();
+    // Drop the project's shared prefix first: those segments say nothing about
+    // this particular endpoint.
+    let rest = &segments[shared.len().min(segments.len())..];
+    let candidates: Vec<&str> = if rest.is_empty() { segments.clone() } else { rest.to_vec() };
+    // The module is one level: the first segment that names a feature. Deeper
+    // levels name sub-areas and belong in the controller's own label, not here.
+    if rest.is_empty() {
+        // One package for the whole project: nothing is left after removing the
+        // shared prefix, so the most specific part of the package is the label.
+        // `com.example.pay` reads as `pay`, not `com`.
+        return candidates
+            .iter()
+            .rev()
+            .copied()
+            .find(|s| !boilerplate(s))
+            .or_else(|| candidates.last().copied())
+            .unwrap_or_default()
+            .to_owned();
+    }
+    // Several packages: the first level after the shared prefix is the feature.
+    candidates
+        .iter()
+        .copied()
+        .find(|s| !boilerplate(s))
+        .or_else(|| candidates.first().copied())
+        .unwrap_or_default()
+        .to_owned()
+}
+
 fn package_of_path(path: &str, name: &str, outer: &str) -> String {
     let normalised = path.replace('\\', "/");
     let segments: Vec<&str> = normalised.split('/').collect();
@@ -2004,8 +2402,34 @@ fn load_class(
                 Err(_) => continue,
             },
         };
-        let model = spring::parse(&src);
-        if let Some(class) = model.classes.iter().find(|c| c.name == name) {
+        let Some(language) = spring::Language::from_path(&path) else { continue };
+        let model = spring::parse(language, &src);
+        // `scope` is the identity the caller wants, e.g.
+        // `com.dto.Outer.Update::Request` — package dots kept, one `::` before the
+        // type. `split_qualified` recovers `Outer::Update` as the class path and
+        // `Class::outer` records exactly that. A file may declare two member types
+        // with the same simple name (`Outer.Create.Request` and
+        // `Outer.Update.Request`); matching on the name alone took the first one and
+        // handed back the wrong fields, so the path decides.
+        let wanted_path = scope
+            .rsplit_once("::")
+            .and_then(|(owner, _)| self::split_qualified(owner))
+            .map(|(_, path)| path);
+        let matches = |c: &spring::Class| {
+            c.name == name
+                && match &wanted_path {
+                    Some(path) => c.outer == *path,
+                    None => true,
+                }
+        };
+        let chosen = model
+            .classes
+            .iter()
+            .find(|c| matches(c))
+            // Fall back to the name alone when the path did not narrow anything:
+            // the caller may hold the package only.
+            .or_else(|| model.classes.iter().find(|c| c.name == name));
+        if let Some(class) = chosen {
             // This file's imports: its own fields resolve against them, and no
             // other pass has parsed this file.
             let mut file_imports: HashMap<String, String> = HashMap::new();
@@ -2049,9 +2473,13 @@ pub fn to_json(result: &ScanResult) -> Value {
             "summary": e.summary,
             "handler": e.handler(),
             "class": e.class_name,
+            "display": e.display_name,
+            "module": e.module,
+            "projectModule": e.project_module,
             "framework": e.framework,
             "file": e.file,
             "line": e.line + 1,
+            "col": e.col,
             "params": e.query_params.iter().map(|p| p.name.clone()).collect::<Vec<_>>(),
             "body": e.body_type,
         })).collect::<Vec<_>>(),

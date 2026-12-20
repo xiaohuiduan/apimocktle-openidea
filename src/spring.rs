@@ -1,18 +1,16 @@
-//! Parses Spring MVC, JAX-RS and Feign declarations out of a token stream.
+//! Shared parsed model and language-neutral endpoint semantics.
 //!
-//! OpenIDEA plugins run in a WASM sandbox and cannot use a Java parser, so the
-//! controller model is recovered from tokens: class-level and method-level
-//! mapping annotations, parameter annotations, and a best-effort return type
-//! and DTO field list.
-
-use crate::java::{Kind, Lexed, ident, is, lex, matching};
+//! The Java and Kotlin tree-sitter adapters in `syntax` produce `FileModel`;
+//! this module turns that model into routes, parameter kinds, summaries and
+//! source locations. It no longer contains a tokenizer or a hand-written
+//! parser.
 
 /// One annotation: its simple name and its arguments.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Ann {
     pub name: String,
     pub args: Vec<Arg>,
-    /// Token index of the `@`.
+    /// Byte offset of the `@` in the source.
     pub at: usize,
 }
 
@@ -76,9 +74,12 @@ pub struct RawEndpoint {
     pub http_method: Option<String>,
     pub path: String,
     pub class_name: String,
+    /// `@Api(tags = "…")` on the class when present, else the class name.
+    pub display_name: String,
     pub method_name: String,
     pub package: String,
-    /// Token index of the mapping annotation, for the source location.
+    /// Byte offset of the first annotation, or of the method name when it has
+    /// no annotations, for the source location.
     pub at: usize,
     pub summary: String,
     pub description: String,
@@ -94,6 +95,7 @@ pub struct Method {
     pub ret: String,
     pub params: Vec<Param>,
     pub doc: String,
+    /// Byte offset of the method name.
     pub at: usize,
 }
 
@@ -150,735 +152,34 @@ pub struct FileModel {
     pub classes: Vec<Class>,
 }
 
-const MODIFIERS: &[&str] = &[
-    "public",
-    "private",
-    "protected",
-    "static",
-    "final",
-    "transient",
-    "volatile",
-    "abstract",
-    "native",
-    "synchronized",
-    "strictfp",
-    "default",
-    "sealed",
-    "non-sealed",
-    "val",
-    "var",
-];
-
-fn is_modifier(word: &str) -> bool {
-    MODIFIERS.contains(&word)
+/// The source language a file is parsed as. `.kt` is the only Kotlin form the
+/// scanner admits; script files (`.kts`) remain outside the language set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Language {
+    Java,
+    Kotlin,
 }
 
-/// Parses one source file.
-pub fn parse(src: &str) -> FileModel {
-    let lexed = lex(src);
-    let n = lexed.toks.len();
-    let mut model = FileModel::default();
-    let mut pending: Vec<Ann> = Vec::new();
-    let mut i = 0usize;
-    while i < n {
-        if is(src, &lexed, i, '@') {
-            if let Some((ann, next)) = read_ann(src, &lexed, i) {
-                pending.push(ann);
-                i = next;
-                continue;
-            }
-            i += 1;
-            continue;
-        }
-        if let Some(word) = ident(src, &lexed, i) {
-            match word {
-                "package" => {
-                    let (name, next) = read_dotted(src, &lexed, i + 1);
-                    model.package = name;
-                    i = next;
-                    continue;
-                }
-                "import" => {
-                    let (name, next) = read_dotted(src, &lexed, i + 1);
-                    if !name.is_empty() {
-                        model.imports.push(name);
-                    }
-                    i = next;
-                    continue;
-                }
-                "class" | "interface" | "enum" | "record" => {
-                    let mut j = i + 1;
-                    while j < n && ident(src, &lexed, j).is_none() {
-                        j += 1;
-                    }
-                    let Some(name) = ident(src, &lexed, j).map(str::to_owned) else {
-                        i += 1;
-                        continue;
-                    };
-                    let type_params = type_params_of(src, &lexed, j + 1);
-                    let doc = doc_before(src, &lexed, lexed.toks[i].start);
-                    if word == "enum" {
-                        let mut k = j + 1;
-                        while k < n && !is(src, &lexed, k, '{') {
-                            k += 1;
-                        }
-                        if is(src, &lexed, k, '{') {
-                            i = matching(src, &lexed, k, '{', '}').unwrap_or(n - 1) + 1;
-                        } else {
-                            i = k + 1;
-                        }
-                        pending.clear();
-                        continue;
-                    }
-                    // A record or a Kotlin class may carry its fields in a
-                    // primary constructor before the body.
-                    let mut k = j + 1;
-                    let mut ctor_fields: Vec<Field> = Vec::new();
-                    while k < n && !is(src, &lexed, k, '{') && !is(src, &lexed, k, ';') && !is(src, &lexed, k, '(') {
-                        k += 1;
-                    }
-                    if is(src, &lexed, k, '(') {
-                        let close = matching(src, &lexed, k, '(', ')').unwrap_or(n - 1);
-                        ctor_fields = parse_params(src, &lexed, k + 1, close)
-                            .into_iter()
-                            .map(|p| Field { name: p.name, ty: p.ty, anns: p.anns, doc: p.doc, value: None })
-                            .collect();
-                        k = close + 1;
-                        while k < n
-                            && !is(src, &lexed, k, '{')
-                            && !is(src, &lexed, k, ';')
-                            && !is(src, &lexed, k, '}')
-                        {
-                            if is(src, &lexed, k, '@')
-                                || ident(src, &lexed, k).is_some_and(|w| {
-                                    matches!(w, "class" | "interface" | "enum" | "record")
-                                })
-                            {
-                                break;
-                            }
-                            k += 1;
-                        }
-                        if !is(src, &lexed, k, '{') && !is(src, &lexed, k, ';') && !is(src, &lexed, k, '}') {
-                            // The class ended without a body: keep its fields.
-                            if word == "class" || word == "record" {
-                                model.classes.push(Class {
-                                    name,
-                                    type_params: type_params.clone(),
-                                    anns: std::mem::take(&mut pending),
-                                    doc,
-                                    fields: ctor_fields,
-                                    ..Class::default()
-                                });
-                            } else {
-                                pending.clear();
-                            }
-                            i = k;
-                            continue;
-                        }
-                    }
-                    if is(src, &lexed, k, '{') {
-                        let end = matching(src, &lexed, k, '{', '}').unwrap_or(n - 1);
-                        if word == "class" || word == "interface" || word == "record" {
-                            let mut class = Class {
-                                name,
-                                type_params: type_params.clone(),
-                                anns: std::mem::take(&mut pending),
-                                doc,
-                                fields: ctor_fields,
-                                ..Class::default()
-                            };
-                            parse_body(src, &lexed, k + 1, end, &mut class);
-                            // Nested types are types too: the index finds files
-                            // by name, so `Request` inside `Ctrl.java` is not
-                            // reachable unless it is a class of its own here.
-                            // Depth-first so an inner type is registered before
-                            // the type that declares it (harmless, and it keeps
-                            // the order stable).
-                            let nested = std::mem::take(&mut class.nested);
-                            let owner = class.name.clone();
-                            model.classes.push(class);
-                            push_nested(&mut model.classes, nested, &owner);
-                        } else {
-                            pending.clear();
-                        }
-                        i = end + 1;
-                        continue;
-                    }
-                    pending.clear();
-                    i = k + 1;
-                    continue;
-                }
-                _ => {}
-            }
-        }
-        i += 1;
-    }
-    model
-}
-
-fn read_dotted(src: &str, lexed: &Lexed, from: usize) -> (String, usize) {
-    let n = lexed.toks.len();
-    let mut name = String::new();
-    let mut i = from;
-    while i < n {
-        if is(src, lexed, i, ';') {
-            i += 1;
-            break;
-        }
-        if let Some(word) = ident(src, lexed, i) {
-            name.push_str(word);
-        } else if is(src, lexed, i, '.') {
-            name.push('.');
-        } else if is(src, lexed, i, '*') {
-            name.push('*');
+impl Language {
+    /// Case-insensitive extension sniffing; returns `None` for other files.
+    pub fn from_path(path: &str) -> Option<Self> {
+        let lower = path.to_ascii_lowercase();
+        if lower.ends_with(".java") {
+            Some(Self::Java)
+        } else if lower.ends_with(".kt") {
+            Some(Self::Kotlin)
         } else {
-            break;
+            None
         }
-        i += 1;
-    }
-    (name, i)
-}
-
-/// The type parameters declared between a class name and its body:
-/// `class Result<T, E>` yields `["T", "E"]`. Only the name of each parameter is
-/// kept, which drops a Kotlin `: Any` or a Java `extends Comparable<T>` bound as
-/// well as a Kotlin `in`/`out` variance modifier or a leading type annotation.
-/// `from` must be the token after the name.
-fn type_params_of(src: &str, lexed: &Lexed, from: usize) -> Vec<String> {
-    if !is(src, lexed, from, '<') {
-        return Vec::new();
-    }
-    let Some(close) = matching(src, lexed, from, '<', '>') else {
-        return Vec::new();
-    };
-    let mut out: Vec<String> = Vec::new();
-    let mut depth = 0i32;
-    let mut start = from + 1;
-    let mut i = from + 1;
-    while i <= close {
-        // Nested angle brackets belong to a bound (`Comparable<T>`), so only a
-        // comma at depth 0 starts the next parameter.
-        if i == close || (is(src, lexed, i, ',') && depth == 0) {
-            if let Some(name) = param_name(src, lexed, start, i) {
-                out.push(name.to_owned());
-            }
-            start = i + 1;
-        } else if is(src, lexed, i, '<') {
-            depth += 1;
-        } else if is(src, lexed, i, '>') {
-            depth -= 1;
-        }
-        i += 1;
-    }
-    out
-}
-
-/// The name one parameter segment declares. A bound keyword ends it, so the
-/// identifier before the bound wins over a Kotlin `in`/`out` variance modifier
-/// or a leading annotation (`class ApiResult<out T : Any>` names `T`); without a
-/// bound the last identifier is the name.
-fn param_name<'a>(src: &'a str, lexed: &Lexed, from: usize, to: usize) -> Option<&'a str> {
-    let mut last: Option<&'a str> = None;
-    let mut i = from;
-    while i < to {
-        if is(src, lexed, i, ':') || ident(src, lexed, i) == Some("extends") {
-            return last;
-        }
-        if let Some(word) = ident(src, lexed, i) {
-            last = Some(word);
-        }
-        i += 1;
-    }
-    last
-}
-
-/// Adds `nested` and everything declared inside it to `out`.
-///
-/// Each nested type records its declaring type in `outer` (`Outer`, or
-/// `Outer::Inner` one level deeper), which is what lets the scan tell two
-/// same-named inner types apart.
-fn push_nested(out: &mut Vec<Class>, nested: Vec<Class>, outer: &str) {
-    for mut class in nested {
-        let deeper = std::mem::take(&mut class.nested);
-        class.outer = outer.to_owned();
-        let qualified = if outer.is_empty() {
-            class.name.clone()
-        } else {
-            format!("{outer}::{}", class.name)
-        };
-        out.push(class);
-        push_nested(out, deeper, &qualified);
     }
 }
 
-fn parse_body(src: &str, lexed: &Lexed, from: usize, to: usize, class: &mut Class) {
-    // Javadoc search stops here: a member without its own doc must not inherit
-    // the class comment (that is how every route of a controller ended up
-    // summarised as the class title). `from` follows the class's `{`, so the
-    // floor is that brace's end — not the first token's start, which the doc
-    // written just inside the body comes before.
-    let floor = from
-        .checked_sub(1)
-        .and_then(|open| lexed.toks.get(open))
-        .map_or(0, |open| open.end);
-    let mut anns: Vec<Ann> = Vec::new();
-    let mut seg: Vec<usize> = Vec::new();
-    let mut i = from;
-    while i < to {
-        if is(src, lexed, i, '@')
-            && let Some((ann, next)) = read_ann(src, lexed, i)
-        {
-            // Kotlin has no `;`, so an annotation always starts a new
-            // declaration. A statement still sitting in `seg`
-            // (`private val client = Client()`, or the `= "x"` tail of an
-            // expression-bodied function) must be settled here: its `=` would
-            // otherwise make every later `(` look like an initializer and the
-            // methods that follow are swallowed into the property. Java
-            // declarations end with `;`, so nothing is pending there and this
-            // stays out of Java's way — including a type annotation inside a
-            // generic or array type, which belongs to the field being built.
-            let kotlin_leftover = seg
-                .iter()
-                .copied()
-                .any(|t| ident(src, lexed, t).is_some_and(|w| matches!(w, "val" | "var" | "fun")));
-            let body_tail = seg.first().is_some_and(|&t| is(src, lexed, t, '='));
-            if !seg.is_empty() && (kotlin_leftover || body_tail) {
-                if let Some(field) = parse_field(src, lexed, &seg, &anns, floor) {
-                    class.fields.push(field);
-                }
-                anns.clear();
-                seg.clear();
-            }
-            anns.push(ann);
-            i = next;
-            continue;
-        }
-        if is(src, lexed, i, '(') {
-            let has_assign = seg.iter().any(|&t| is(src, lexed, t, '='));
-            let name_tok = seg.iter().rev().copied().find(|&t| ident(src, lexed, t).is_some());
-            let is_fun = seg.iter().any(|&t| ident(src, lexed, t) == Some("fun"));
-            if !has_assign
-                && let (Some(name_tok), Some(name)) = (name_tok, name_tok.and_then(|t| ident(src, lexed, t)))
-            {
-                let close = matching(src, lexed, i, '(', ')').unwrap_or(to);
-                let params = parse_params(src, lexed, i + 1, close);
-                // Kotlin writes the return type after the parameter list.
-                let (ret, next) = if is_fun {
-                    kotlin_return(src, lexed, close + 1, to)
-                } else {
-                    (type_before(src, lexed, &seg, name_tok), close + 1)
-                };
-                let doc = doc_from(
-                    src,
-                    lexed,
-                    floor,
-                    lexed.toks[anns.first().map_or(name_tok, |a| a.at)].start,
-                );
-                class.methods.push(Method {
-                    name: name.to_owned(),
-                    anns: std::mem::take(&mut anns),
-                    ret,
-                    params,
-                    doc,
-                    at: name_tok,
-                });
-                i = next;
-                seg.clear();
-                continue;
-            }
-            // A field initializer or a call: skip the parentheses so their
-            // commas and equals signs cannot split the statement.
-            let close = matching(src, lexed, i, '(', ')').unwrap_or(i);
-            i = close + 1;
-            continue;
-        }
-        if is(src, lexed, i, '{') {
-            let close = matching(src, lexed, i, '{', '}').unwrap_or(to);
-            // A nested type (`class Request {}` inside a controller or another
-            // DTO) has its own body. Skipping the block is right for a method or
-            // an initializer, but it used to drop the nested type entirely: a
-            // controller whose request body was an inner class published an
-            // endpoint with an empty schema. `seg` still holds the declaration
-            // head at this point (`public static class Request`), which is what
-            // names it.
-            if let Some(mut inner) = nested_class(src, lexed, &seg, &anns) {
-                parse_body(src, lexed, i + 1, close, &mut inner);
-                class.nested.push(inner);
-                anns.clear();
-                seg.clear();
-                i = close + 1;
-                continue;
-            }
-            i = close + 1;
-            anns.clear();
-            seg.clear();
-            continue;
-        }
-        if is(src, lexed, i, '}') {
-            break;
-        }
-        if is(src, lexed, i, ';') {
-            if let Some(field) = parse_field(src, lexed, &seg, &anns, floor) {
-                class.fields.push(field);
-            }
-            anns.clear();
-            seg.clear();
-            i += 1;
-            continue;
-        }
-        // Kotlin declarations have no trailing `;`, so `val`, `var` and `fun`
-        // end the statement before them. Without this a property initializer
-        // leaks its `=` into the declaration that follows and swallows it.
-        if !seg.is_empty()
-            && let Some(word) = ident(src, lexed, i)
-            && matches!(word, "val" | "var" | "fun")
-        {
-            if let Some(field) = parse_field(src, lexed, &seg, &anns, floor) {
-                class.fields.push(field);
-            }
-            anns.clear();
-            seg.clear();
-        }
-        seg.push(i);
-        i += 1;
+/// Parses one source file with the tree-sitter grammar for `language`.
+pub fn parse(language: Language, src: &str) -> FileModel {
+    match language {
+        Language::Java => crate::syntax::java::parse(src),
+        Language::Kotlin => crate::syntax::kotlin::parse(src),
     }
-    if let Some(field) = parse_field(src, lexed, &seg, &anns, floor) {
-        class.fields.push(field);
-    }
-}
-
-/// A type declared inside a body: `public static class Request {}`.
-///
-/// `head` holds the tokens of the declaration up to (not including) its `{`:
-/// modifiers, the `class`/`interface`/`record` keyword, the name and any type
-/// parameters. Returns `None` for any other block — a method body, an
-/// initializer, a lambda — which the caller then skips as before.
-fn nested_class(src: &str, lexed: &Lexed, head: &[usize], anns: &[Ann]) -> Option<Class> {
-    let mut name: Option<String> = None;
-    let mut type_params: Vec<String> = Vec::new();
-    let mut saw_keyword = false;
-    let mut k = 0usize;
-    while k < head.len() {
-        let t = head[k];
-        if let Some(word) = ident(src, lexed, t) {
-            if matches!(word, "class" | "interface" | "record") {
-                saw_keyword = true;
-                // The name follows the keyword; a type parameter list may come
-                // after it (`class Box<T>`).
-                if let Some(next) = head.get(k + 1).and_then(|&n| ident(src, lexed, n)) {
-                    name = Some(next.to_owned());
-                }
-            }
-            k += 1;
-            continue;
-        }
-        if saw_keyword && is(src, lexed, t, '<') {
-            let close = matching(src, lexed, t, '<', '>').unwrap_or(head.len() - 1);
-            for &inner in head.iter().filter(|&&h| h > t && h < close) {
-                if let Some(word) = ident(src, lexed, inner)
-                    && word.chars().next().is_some_and(|c| c.is_ascii_uppercase())
-                {
-                    type_params.push(word.to_owned());
-                }
-            }
-            k = head.iter().position(|&h| h > close).unwrap_or(head.len());
-            continue;
-        }
-        k += 1;
-    }
-    let name = name?;
-    Some(Class {
-        name,
-        type_params,
-        anns: anns.to_vec(),
-        ..Class::default()
-    })
-}
-
-fn parse_field(src: &str, lexed: &Lexed, seg: &[usize], anns: &[Ann], floor: usize) -> Option<Field> {
-    let cut = seg.iter().position(|&t| is(src, lexed, t, '=')).unwrap_or(seg.len());
-    let head = &seg[..cut];
-    if head.is_empty() {
-        return None;
-    }
-    // `private static final String PATH = "/api/x";` — the initializer is what
-    // an annotation may reference by name.
-    let value = seg
-        .get(cut + 1)
-        .filter(|&&t| lexed.toks[t].kind == Kind::Str)
-        .map(|&t| lexed.toks[t].text(src).to_owned());
-    let doc_at = |token: usize| doc_from(src, lexed, floor, lexed.toks[anns.first().map_or(token, |a| a.at)].start);
-    // Kotlin writes `val name: Type`.
-    if let Some(colon) = head.iter().position(|&t| is(src, lexed, t, ':')) {
-        let name_tok = head[..colon]
-            .iter()
-            .rev()
-            .copied()
-            .find(|&t| ident(src, lexed, t).is_some_and(|w| w != "val" && w != "var"))?;
-        let name = ident(src, lexed, name_tok)?.to_owned();
-        if is_modifier(&name) {
-            return None;
-        }
-        let first = *head.get(colon + 1)?;
-        let last = *head.last()?;
-        if lexed.toks[last].end <= lexed.toks[first].start {
-            return None;
-        }
-        let ty = src[lexed.toks[first].start..lexed.toks[last].end].trim().to_owned();
-        if ty.is_empty() {
-            return None;
-        }
-        return Some(Field { name, ty, anns: anns.to_vec(), doc: doc_at(name_tok), value });
-    }
-    let name_tok = head.iter().rev().copied().find(|&t| ident(src, lexed, t).is_some())?;
-    let name = ident(src, lexed, name_tok)?.to_owned();
-    if is_modifier(&name) {
-        return None;
-    }
-    let ty = type_before(src, lexed, head, name_tok);
-    if ty.is_empty() {
-        return None;
-    }
-    Some(Field { name, ty, anns: anns.to_vec(), doc: doc_at(name_tok), value })
-}
-
-/// A Kotlin `fun` return type, written after the parameter list as `: Type`.
-fn kotlin_return(src: &str, lexed: &Lexed, from: usize, to: usize) -> (String, usize) {
-    if from < to
-        && is(src, lexed, from, ':')
-        && let Some(first) = lexed.toks.get(from + 1)
-    {
-        let mut end = from + 1;
-        while end < to
-            && !is(src, lexed, end, '{')
-            && !is(src, lexed, end, '=')
-            && !is(src, lexed, end, '}')
-            && !is(src, lexed, end, ';')
-        {
-            end += 1;
-        }
-        if end > from + 1
-            && let Some(last) = lexed.toks.get(end - 1)
-        {
-            let ty = src[first.start..last.end].trim().to_owned();
-            return (ty, end);
-        }
-    }
-    (String::new(), from)
-}
-
-/// The declared type written before `name_tok`, with modifiers dropped.
-fn type_before(src: &str, lexed: &Lexed, seg: &[usize], name_tok: usize) -> String {
-    let start = seg
-        .iter()
-        .copied()
-        .find(|&t| ident(src, lexed, t).is_none_or(|w| !is_modifier(w)));
-    let Some(start) = start else { return String::new() };
-    if lexed.toks[start].start >= lexed.toks[name_tok].start {
-        return String::new();
-    }
-    src[lexed.toks[start].start..lexed.toks[name_tok].start].trim().to_owned()
-}
-
-fn parse_params(src: &str, lexed: &Lexed, from: usize, to: usize) -> Vec<Param> {
-    let mut out = Vec::new();
-    let mut parts: Vec<(usize, usize)> = Vec::new();
-    let mut start = from;
-    let mut angle = 0i32;
-    let mut paren = 0i32;
-    let mut i = from;
-    while i < to {
-        if is(src, lexed, i, '<') {
-            angle += 1;
-        } else if is(src, lexed, i, '>') {
-            angle = (angle - 1).max(0);
-        } else if is(src, lexed, i, '(') || is(src, lexed, i, '{') {
-            paren += 1;
-        } else if is(src, lexed, i, ')') || is(src, lexed, i, '}') {
-            paren = (paren - 1).max(0);
-        } else if is(src, lexed, i, ',') && angle == 0 && paren == 0 {
-            parts.push((start, i));
-            start = i + 1;
-        }
-        i += 1;
-    }
-    if start < to {
-        parts.push((start, to));
-    }
-    for (a, b) in parts {
-        if let Some(p) = parse_param(src, lexed, a, b) {
-            out.push(p);
-        }
-    }
-    out
-}
-
-fn parse_param(src: &str, lexed: &Lexed, from: usize, to: usize) -> Option<Param> {
-    let mut anns: Vec<Ann> = Vec::new();
-    let mut rest: Vec<usize> = Vec::new();
-    let mut i = from;
-    while i < to {
-        if is(src, lexed, i, '@')
-            && let Some((ann, next)) = read_ann(src, lexed, i)
-        {
-            anns.push(ann);
-            i = next;
-            continue;
-        }
-        rest.push(i);
-        i += 1;
-    }
-    if let Some((colon, first, last)) = kotlin_param(src, lexed, &rest) {
-        let name_tok = rest[..colon]
-            .iter()
-            .rev()
-            .copied()
-            .find(|&t| ident(src, lexed, t).is_some_and(|w| !is_modifier(w)))?;
-        let name = ident(src, lexed, name_tok)?.to_owned();
-        if lexed.toks[last].end <= lexed.toks[first].start {
-            return None;
-        }
-        let ty = src[lexed.toks[first].start..lexed.toks[last].end].trim().to_owned();
-        let doc = doc_before(src, lexed, lexed.toks[anns.first().map_or(name_tok, |a| a.at)].start);
-        return Some(Param { name, ty, anns, doc });
-    }
-    let name_tok = rest.iter().rev().copied().find(|&t| ident(src, lexed, t).is_some())?;
-    let name = ident(src, lexed, name_tok)?.to_owned();
-    let ty = type_before(src, lexed, &rest, name_tok);
-    let doc = doc_before(src, lexed, lexed.toks[anns.first().map_or(name_tok, |a| a.at)].start);
-    Some(Param { name, ty, anns, doc })
-}
-
-/// A Kotlin parameter is written `name: Type`: its colon and the type's first
-/// and last token.
-fn kotlin_param(src: &str, lexed: &Lexed, rest: &[usize]) -> Option<(usize, usize, usize)> {
-    let colon = rest.iter().position(|&t| is(src, lexed, t, ':'))?;
-    let first = *rest.get(colon + 1)?;
-    let last = *rest.last()?;
-    Some((colon, first, last))
-}
-
-fn read_ann(src: &str, lexed: &Lexed, at: usize) -> Option<(Ann, usize)> {
-    let mut i = at + 1;
-    let mut name = ident(src, lexed, i)?;
-    let mut end = i + 1;
-    while is(src, lexed, end, '.') {
-        match ident(src, lexed, end + 1) {
-            Some(seg) => {
-                name = seg;
-                end += 2;
-            }
-            None => break,
-        }
-    }
-    let mut args = Vec::new();
-    if is(src, lexed, end, '(') {
-        let close = matching(src, lexed, end, '(', ')')?;
-        args = parse_ann_args(src, lexed, end + 1, close);
-        end = close + 1;
-    }
-    i = end;
-    let _ = i;
-    Some((Ann { name: name.to_owned(), args, at }, end))
-}
-
-fn parse_ann_args(src: &str, lexed: &Lexed, from: usize, to: usize) -> Vec<Arg> {
-    let mut parts: Vec<Vec<usize>> = vec![Vec::new()];
-    let mut depth = 0i32;
-    for t in from..to {
-        if is(src, lexed, t, '{') || is(src, lexed, t, '(') {
-            depth += 1;
-        } else if is(src, lexed, t, '}') || is(src, lexed, t, ')') {
-            depth = (depth - 1).max(0);
-        } else if is(src, lexed, t, ',') && depth == 0 {
-            parts.push(Vec::new());
-            continue;
-        }
-        if let Some(last) = parts.last_mut() {
-            last.push(t);
-        }
-    }
-    let mut out = Vec::new();
-    for part in parts {
-        if part.is_empty() {
-            continue;
-        }
-        let mut key = "value".to_owned();
-        let mut idx = 0usize;
-        if let Some(word) = ident(src, lexed, part[0])
-            && part.len() > 1
-            && is(src, lexed, part[1], '=')
-        {
-            key = word.to_owned();
-            idx = 2;
-        }
-        let mut strings = Vec::new();
-        let mut idents = Vec::new();
-        for &t in &part[idx..] {
-            match lexed.toks[t].kind {
-                Kind::Str => strings.push(unescape(lexed.toks[t].text(src))),
-                Kind::Ident => idents.push(lexed.toks[t].text(src).to_owned()),
-                _ => {}
-            }
-        }
-        out.push(Arg { key, strings, idents });
-    }
-    out
-}
-
-fn unescape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars();
-    while let Some(c) = chars.next() {
-        if c != '\\' {
-            out.push(c);
-            continue;
-        }
-        match chars.next() {
-            Some('n') => out.push('\n'),
-            Some('t') => out.push('\t'),
-            Some('r') => out.push('\r'),
-            Some(other) => out.push(other),
-            None => out.push('\\'),
-        }
-    }
-    out
-}
-
-/// The Javadoc written just above `byte`, if any.
-fn doc_before(src: &str, lexed: &Lexed, byte: usize) -> String {
-    doc_from(src, lexed, 0, byte)
-}
-
-/// The last Javadoc that ends at or before `byte` and starts at or after
-/// `floor`.
-fn doc_from(src: &str, lexed: &Lexed, floor: usize, byte: usize) -> String {
-    let found = lexed
-        .docs
-        .iter()
-        .rev()
-        .find(|(start, end)| *end <= byte && *start >= floor)
-        .copied();
-    match found {
-        Some((start, end)) => doc_text(&src[start..end]),
-        None => String::new(),
-    }
-}
-
-fn doc_text(raw: &str) -> String {
-    let inner = raw.trim_start_matches("/**").trim_end_matches("*/");
-    let mut lines: Vec<String> = Vec::new();
-    for line in inner.lines() {
-        let cleaned = line.trim().trim_start_matches('*').trim();
-        lines.push(cleaned.to_owned());
-    }
-    while lines.first().is_some_and(|l| l.is_empty()) {
-        lines.remove(0);
-    }
-    while lines.last().is_some_and(|l| l.is_empty()) {
-        lines.pop();
-    }
-    lines.join("\n")
 }
 
 fn first_line(text: &str) -> String {
@@ -887,6 +188,27 @@ fn first_line(text: &str) -> String {
         .find(|l| !l.is_empty() && !l.starts_with('@'))
         .unwrap_or("")
         .to_owned()
+}
+
+/// The display name a class gives itself: `@Api(tags = "…")` (Springfox),
+/// `@Tag(name = "…")` (springdoc), or a Kotlin `@Api(tags = ["…"])`.
+///
+/// The first tag wins: a list is ordered by importance and the dashboard groups
+/// by the controller's name, so one label has to be chosen.
+fn class_tag(anns: &[Ann]) -> Option<String> {
+    annotation_text(anns, "Api", "tags")
+        .or_else(|| annotation_text(anns, "Tag", "name"))
+        .filter(|text| !text.is_empty())
+}
+
+/// The author's own title for a route: `@Operation(summary = "…")` (Swagger 3)
+/// or `@ApiOperation("…")` / `@ApiOperation(value = "…")` (Swagger 2).
+///
+/// Swagger 2 writes the title as the bare value (`@ApiOperation("支付回调")`), which
+/// `parse_ann_args` stores under the default key `value`.
+fn method_title(anns: &[Ann]) -> Option<String> {
+    annotation_text(anns, "Operation", "summary")
+        .or_else(|| annotation_text(anns, "ApiOperation", "value"))
 }
 
 /// A string attribute of a named annotation: `@Operation(summary = "…")`.
@@ -1064,13 +386,16 @@ fn param_kind(param: &Param) -> (ParamKind, Option<String>, bool) {
 }
 
 /// The endpoints one parsed file declares.
-pub fn endpoints(model: &FileModel, src: &str) -> Vec<RawEndpoint> {
-    let lexed = lex(src);
+pub fn endpoints(model: &FileModel, _src: &str) -> Vec<RawEndpoint> {
     let mut out = Vec::new();
     for class in &model.classes {
         let Some(framework) = framework_of(class) else { continue };
         let prefixes = class_prefix(&class.anns);
         let class_summary = first_line(&class.doc);
+        // A project names its controllers for humans in `@Api(tags = "微信支付回调V2")`,
+        // and that is the label a reader recognises — the class name is often an
+        // abbreviation or a legacy `XxxController`. Fall back to the class name.
+        let display_name = class_tag(&class.anns).unwrap_or_else(|| class.name.clone());
         for method in &class.methods {
             let Some(http_method) = method.anns.iter().find_map(verb_of) else {
                 continue;
@@ -1095,11 +420,14 @@ pub fn endpoints(model: &FileModel, src: &str) -> Vec<RawEndpoint> {
             }
             // A Swagger annotation is the author's own title for the route; the
             // Javadoc and then the method name are the fallbacks.
-            let mut summary = annotation_text(&method.anns, "Operation", "summary").unwrap_or_else(|| first_line(&method.doc));
+            let mut summary = method_title(&method.anns)
+                .unwrap_or_else(|| first_line(&method.doc));
             if summary.is_empty() {
                 summary = method.name.clone();
             }
-            let described = annotation_text(&method.anns, "Operation", "description").unwrap_or_else(|| method.doc.clone());
+            let described = annotation_text(&method.anns, "Operation", "description")
+                .or_else(|| annotation_text(&method.anns, "ApiOperation", "notes"))
+                .unwrap_or_else(|| method.doc.clone());
             let description = if described.is_empty() {
                 if class_summary.is_empty() {
                     format!("{}#{}", class.name, method.name)
@@ -1127,6 +455,7 @@ pub fn endpoints(model: &FileModel, src: &str) -> Vec<RawEndpoint> {
                         http_method: http_method.clone(),
                         path: join_path(prefix, sub),
                         class_name: class.name.clone(),
+                        display_name: display_name.clone(),
                         method_name: method.name.clone(),
                         package: model.package.clone(),
                         at: method.anns.first().map_or(method.at, |a| a.at),
@@ -1140,13 +469,20 @@ pub fn endpoints(model: &FileModel, src: &str) -> Vec<RawEndpoint> {
             }
         }
     }
-    let _ = lexed;
     out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse_java(src: &str) -> FileModel {
+        parse(Language::Java, src)
+    }
+
+    fn parse_kotlin(src: &str) -> FileModel {
+        parse(Language::Kotlin, src)
+    }
 
     const SPRING: &str = r#"
 package com.acme.user;
@@ -1207,7 +543,7 @@ public class ItemController {
     public String plain() { return null; }
 }
 "#;
-        let model = parse(src);
+        let model = parse_java(src);
         let eps = endpoints(&model, src);
         assert_eq!(eps.len(), 2);
         let named = eps.iter().find(|e| e.path == "/qry").expect("the named route");
@@ -1220,7 +556,7 @@ public class ItemController {
 
     #[test]
     fn reads_spring_routes() {
-        let model = parse(SPRING);
+        let model = parse_java(SPRING);
         assert_eq!(model.package, "com.acme.user");
         assert_eq!(model.classes.len(), 1);
         let eps = endpoints(&model, SPRING);
@@ -1258,7 +594,7 @@ public class UserDto {
     public String getName() { return name; }
 }
 "#;
-        let model = parse(src);
+        let model = parse_java(src);
         let class = &model.classes[0];
         let names: Vec<&str> = class.fields.iter().map(|f| f.name.as_str()).collect();
         assert!(names.contains(&"name"), "{names:?}");
@@ -1277,7 +613,7 @@ public class OrderResource {
     public Order get(@PathParam("id") long id) { return null; }
 }
 "#;
-        let model = parse(src);
+        let model = parse_java(src);
         let eps = endpoints(&model, src);
         assert_eq!(eps.len(), 1);
         assert_eq!(eps[0].path, "/orders/{id}");
@@ -1308,7 +644,7 @@ class OrderController {
 
     #[test]
     fn reads_kotlin_controllers() {
-        let model = parse(KOTLIN);
+        let model = parse_kotlin(KOTLIN);
         let eps = endpoints(&model, KOTLIN);
         assert_eq!(eps.len(), 2, "{eps:#?}");
         assert_eq!(eps[0].path, "/api/v1/orders/{id}");
@@ -1341,7 +677,7 @@ class OrderController {
                 }
             }
         "#;
-        let model = parse(src);
+        let model = parse_kotlin(src);
         let eps = endpoints(&model, src);
         assert_eq!(eps.len(), 2, "{eps:#?}");
         assert_eq!(eps[0].path, "/k/a");
@@ -1360,7 +696,7 @@ public class UserDto {
     private String secret;
 }
 "#;
-        let model = parse(src);
+        let model = parse_java(src);
         let fields = &model.classes[0].fields;
         assert_eq!(fields.len(), 1, "{fields:?}");
         assert_eq!(fields[0].name, "secret");
@@ -1376,7 +712,7 @@ public class UserDto {
     private String name;
 }
 "#;
-        let model = parse(src);
+        let model = parse_java(src);
         let fields = &model.classes[0].fields;
         assert_eq!(fields.len(), 1, "{fields:?}");
         assert_eq!(fields[0].name, "name");
@@ -1393,7 +729,7 @@ public class UserDto {
     private String nickname;
 }
 "#;
-        let model = parse(src);
+        let model = parse_java(src);
         let fields = &model.classes[0].fields;
         assert_eq!(fields.len(), 1, "{fields:?}");
         assert_eq!(fields[0].name, "nickname");
@@ -1414,7 +750,7 @@ class Wallet {
     val balance: Long = 0
 }
 "#;
-        let model = parse(src);
+        let model = parse_kotlin(src);
         let fields = &model.classes[0].fields;
         let names: Vec<&str> = fields.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(names, vec!["secret", "balance"], "{fields:?}");
@@ -1433,7 +769,7 @@ public class UserDto {
     private List<@NonNull String> names;
 }
 "#;
-        let model = parse(src);
+        let model = parse_java(src);
         let fields = &model.classes[0].fields;
         assert_eq!(fields.len(), 1, "{fields:?}");
         assert_eq!(fields[0].name, "names");
@@ -1456,7 +792,7 @@ class Svc {
     fun ping(): String = "pong"
 }
 "#;
-        let model = parse(src);
+        let model = parse_kotlin(src);
         let methods: Vec<&str> = model.classes[0].methods.iter().map(|m| m.name.as_str()).collect();
         assert!(methods.contains(&"helper"), "{methods:?}");
         assert!(methods.contains(&"ping"), "{methods:?}");
@@ -1470,7 +806,7 @@ class Svc {
         let src = r#"
 public record UserDto(Long id, String name, @JsonProperty("user_age") int age) {}
 "#;
-        let model = parse(src);
+        let model = parse_java(src);
         assert_eq!(model.classes.len(), 1);
         let class = &model.classes[0];
         assert_eq!(class.name, "UserDto");
@@ -1493,7 +829,7 @@ class Holder {
     val count: Int
 }
 "#;
-        let model = parse(src);
+        let model = parse_kotlin(src);
         let data = &model.classes[0];
         assert_eq!(data.name, "CreateOrder");
         let names: Vec<&str> = data.fields.iter().map(|f| f.name.as_str()).collect();
@@ -1511,7 +847,7 @@ class Holder {
 public class Result<T> { private T data; }
 class Pair<K, V> { private K key; private V value; }
 "#;
-        let model = parse(src);
+        let model = parse_java(src);
         assert_eq!(model.classes[0].type_params, vec!["T".to_owned()]);
         assert_eq!(model.classes[0].fields[0].ty, "T");
         assert_eq!(model.classes[1].type_params, vec!["K".to_owned(), "V".to_owned()]);
@@ -1524,7 +860,7 @@ class Pair<K, V> { private K key; private V value; }
         let src = r#"
 data class Page<T : Any>(val list: List<T>)
 "#;
-        let model = parse(src);
+        let model = parse_kotlin(src);
         let page = &model.classes[0];
         assert_eq!(page.name, "Page");
         assert_eq!(page.type_params, vec!["T".to_owned()], "the bound is not a parameter");
@@ -1541,7 +877,7 @@ data class Page<T : Any>(val list: List<T>)
 class ApiResult<out T : Any>(val data: T)
 class Wrapped<@Ann T>(val value: T)
 "#;
-        let model = parse(src);
+        let model = parse_kotlin(src);
         assert_eq!(model.classes[0].type_params, vec!["T".to_owned()]);
         assert_eq!(model.classes[0].fields[0].ty, "T");
         assert_eq!(model.classes[1].type_params, vec!["T".to_owned()]);

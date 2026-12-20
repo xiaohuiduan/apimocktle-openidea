@@ -37,7 +37,8 @@ fn main() {
     let mut endpoints: Vec<Endpoint> = Vec::new();
     for file in &files {
         let Ok(src) = std::fs::read_to_string(file) else { continue };
-        let parsed = spring::parse(&src);
+        let Some(language) = spring::Language::from_path(&file.to_string_lossy()) else { continue };
+        let parsed = spring::parse(language, &src);
         for class in &parsed.classes {
             index
                 .entry(class.name.clone())
