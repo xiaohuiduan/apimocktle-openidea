@@ -26,6 +26,20 @@ pub struct ProjectInfo {
 pub struct Category {
     pub id: String,
     pub name: String,
+    /// Parent folder id; `None` for a root folder. ApiMocktle returns `parentId`
+    /// (null for roots) so nested folders can be matched by (parent, name).
+    pub parent_id: Option<String>,
+}
+
+/// The category menu as the server returned it.
+///
+/// `hierarchical` records whether the server speaks the nested-folder extension
+/// at all: a plain YApi server answers `{_id, name}` without `parentId`, and the
+/// caller then keeps the old flat (class-name) categories.
+#[derive(Clone, Debug, Default)]
+pub struct CategoryList {
+    pub items: Vec<Category>,
+    pub hierarchical: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -140,28 +154,41 @@ impl Client {
             .collect())
     }
 
-    pub fn list_categories(&self) -> Result<Vec<Category>, Error> {
+    pub fn list_categories(&self) -> Result<CategoryList, Error> {
         let query = format!("project_id={}&token={}", enc(&self.project_id), enc(&self.token));
         let payload = self.call("GET", GET_CAT_MENU, &query, None)?;
         let items = payload.get("data").and_then(Value::as_array).cloned().unwrap_or_default();
-        Ok(items
+        let hierarchical = items.iter().any(|item| item.get("parentId").is_some() || item.get("parent_id").is_some());
+        let items = items
             .iter()
             .filter_map(|item| {
+                let parent = item.get("parentId").or_else(|| item.get("parent_id"));
+                let parent_id = match parent {
+                    Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
+                    Some(Value::Number(n)) => Some(n.to_string()),
+                    _ => None,
+                };
                 Some(Category {
                     id: item.get("_id").map(|v| v.as_str().map(str::to_owned).unwrap_or_else(|| v.to_string()))?,
                     name: item.get("name").and_then(Value::as_str).unwrap_or_default().to_owned(),
+                    parent_id,
                 })
             })
-            .collect())
+            .collect();
+        Ok(CategoryList { items, hierarchical })
     }
 
-    pub fn create_category(&self, name: &str, desc: &str) -> Result<Category, Error> {
-        let body = json!({
+    pub fn create_category(&self, name: &str, desc: &str, parent_id: Option<&str>) -> Result<Category, Error> {
+        let parent = parent_id.filter(|id| !id.is_empty());
+        let mut body = json!({
             "desc": desc,
             "project_id": self.project_id,
             "name": name,
             "token": self.token,
         });
+        if let (Some(pid), Some(obj)) = (parent, body.as_object_mut()) {
+            obj.insert("parent_id".into(), Value::String(pid.to_owned()));
+        }
         let payload = self.call("POST", ADD_CAT, "", Some(body))?;
         let data = payload.get("data").cloned().unwrap_or(Value::Null);
         let id = data
@@ -171,18 +198,11 @@ impl Client {
         if id.is_empty() {
             return Err(Error::Failed(i18n::category_without_id(name)));
         }
-        Ok(Category { id, name: data.get("name").and_then(Value::as_str).unwrap_or(name).to_owned() })
-    }
-
-    /// The id of `name`, creating the category when it does not exist yet.
-    pub fn find_or_create_category(&self, name: &str, desc: &str) -> Result<Category, Error> {
-        // A server that is briefly unreachable still gets a creation attempt.
-        if let Ok(categories) = self.list_categories()
-            && let Some(found) = categories.into_iter().find(|c| c.name == name && !c.id.is_empty())
-        {
-            return Ok(found);
-        }
-        self.create_category(name, desc)
+        Ok(Category {
+            id,
+            name: data.get("name").and_then(Value::as_str).unwrap_or(name).to_owned(),
+            parent_id: parent.map(str::to_owned),
+        })
     }
 
     pub fn list_apis(&self, cat_id: &str) -> Result<Vec<ApiBrief>, Error> {
@@ -332,6 +352,13 @@ pub fn api_doc(endpoint: &Endpoint, dto: &DtoIndex, depth: u32, lang: i18n::Lang
         body_schema(&endpoint.return_type, depth, &resolve, &scope)
     };
 
+    // The folder the plugin files this endpoint under: the annotation name the
+    // project chose (`@Api(tags = "…")` / `@Tag(name = "…")`), else the class.
+    let class_label = if endpoint.display_name.trim().is_empty() {
+        endpoint.class_name.as_str()
+    } else {
+        endpoint.display_name.as_str()
+    };
     json!({
         "title": endpoint.summary,
         "path": endpoint.path,
@@ -356,8 +383,8 @@ pub fn api_doc(endpoint: &Endpoint, dto: &DtoIndex, depth: u32, lang: i18n::Lang
         "req_body_type": req_body_type,
         "res_body": res_body,
         "res_body_type": "json",
-        "tags": [endpoint.class_name.clone()],
-        "tag": [endpoint.class_name.clone()],
+        "tags": [class_label],
+        "tag": [class_label],
     })
 }
 
@@ -405,6 +432,25 @@ mod tests {
         assert_eq!(res["type"], "object");
         assert_eq!(res["properties"]["id"]["type"], "number");
         assert!(doc["markdown"].as_str().unwrap().contains("UserController#create"));
+    }
+
+    #[test]
+    fn document_tags_use_the_annotation_display_name() {
+        let mut endpoint = endpoint();
+        endpoint.class_name = "PayCallbackController".into();
+        endpoint.display_name = "微信支付回调V2".into();
+        let doc = api_doc(&endpoint, &DtoIndex::default(), 2, i18n::Lang::Zh);
+        assert_eq!(doc["tags"], json!(["微信支付回调V2"]));
+        assert_eq!(doc["tag"], json!(["微信支付回调V2"]));
+        assert!(
+            doc["markdown"].as_str().unwrap().contains("PayCallbackController#create"),
+            "markdown keeps the source handler for traceability"
+        );
+
+        // An empty display name falls back to the class name.
+        endpoint.display_name = String::new();
+        let fallback = api_doc(&endpoint, &DtoIndex::default(), 2, i18n::Lang::Zh);
+        assert_eq!(fallback["tags"], json!(["PayCallbackController"]));
     }
 
     #[test]

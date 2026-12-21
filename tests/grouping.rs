@@ -137,6 +137,20 @@ fn swagger3_tag_names_the_controller() {
     assert_eq!(endpoint.display_name, "微信支付回调V2");
 }
 
+/// Swagger 2 with an array of tags: the first one names the class folder.
+#[test]
+fn swagger2_api_tags_array_uses_the_first_tag() {
+    let files = vec![(
+        "src/cn/acme/pay/controller/PayCallbackController.java",
+        "package cn.acme.pay.controller;\n\n@Api(tags = {\"微信支付回调V2\", \"支付\"})\n@RestController\npublic class PayCallbackController {\n    @PostMapping(\"/callback\")\n    public String callback() { return null; }\n}\n"
+            .to_owned(),
+    )];
+    let scanned = scan(files);
+    let endpoint = find(&scanned, "/callback");
+    println!("swagger2 array display={:?}", endpoint.display_name);
+    assert_eq!(endpoint.display_name, "微信支付回调V2");
+}
+
 /// Without a tag the class name is the label.
 #[test]
 fn a_controller_without_a_tag_uses_the_class_name() {

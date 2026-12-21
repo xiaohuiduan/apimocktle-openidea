@@ -142,7 +142,7 @@ fn the_fixture_project_exports_end_to_end() {
         yapi::Client { base: "http://localhost:4000".into(), token: "secret-token".into(), project_id: "p1".into() };
     let mut docs: Vec<(String, Value)> = Vec::new();
     for endpoint in &scanned.endpoints {
-        let cat = client.find_or_create_category(&endpoint.class_name, CATEGORY_DESC).expect("a category");
+        let cat = client.create_category(&endpoint.class_name, CATEGORY_DESC, None).expect("a category");
         let doc = yapi::api_doc(endpoint, &scanned.dto, 4, openidea_apimocktle::i18n::Lang::En);
         client.save_api(&doc, &cat.id, None).expect("a save");
         docs.push((endpoint.key(), doc));

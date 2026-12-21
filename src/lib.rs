@@ -17,7 +17,7 @@ mod text;
 pub mod yapi;
 pub mod zip;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -47,7 +47,10 @@ const EXPORT_STALL_BUDGET: Duration = Duration::from_secs(20);
 const QUEUE_KEY: &str = "export:queue";
 /// Category ids per server and project, kept across batches. The base URL is
 /// part of the key so a `catid` from one server is never used on another.
-const CATS_KEY: &str = "cats:";
+/// v2: folder ids keyed by (parent id, name) instead of name alone. The old
+/// `cats:` map is neither read nor deleted — it cannot say which parent a
+/// folder belonged to.
+const CATS_KEY: &str = "cats2:";
 /// Routes of the last completed scan, keyed by project root.
 ///
 /// The endpoints provider gets a hard **2 s** call budget
@@ -270,29 +273,196 @@ fn save_categories(base: &str, project_id: &str, map: &HashMap<String, String>) 
     }
 }
 
-/// The category id for `name`, from the cache or the server.
-fn resolve_category(client: &yapi::Client, name: &str, cache: &mut HashMap<String, String>) -> Option<String> {
-    if let Some(id) = cache.get(name).filter(|id| !id.is_empty()) {
-        return Some(id.clone());
-    }
-    let found = client.find_or_create_category(name, category_desc()).ok()?;
-    if found.id.is_empty() {
-        return None;
-    }
-    cache.insert(name.to_owned(), found.id.clone());
-    Some(found.id)
+/// The label a reader knows the class by: `@Api(tags = "…")` / `@Tag(name = "…")`
+/// when the class declares one, else the class name. Same rule as the dashboard.
+fn class_label(endpoint: &Endpoint) -> String {
+    let display = endpoint.display_name.trim();
+    if display.is_empty() { endpoint.class_name.clone() } else { display.to_owned() }
 }
 
-/// Forgets a cached id and creates the category again, for when the server says
-/// the old one does not exist (it was deleted, or belongs to another project).
-fn rebuild_category(client: &yapi::Client, name: &str, cache: &mut HashMap<String, String>) -> Option<String> {
-    cache.remove(name);
-    let created = client.create_category(name, category_desc()).ok()?;
-    if created.id.is_empty() {
-        return None;
+/// True when the scan spans more than one Maven module: `project_module` has at
+/// least two distinct non-empty values.
+fn is_multi_module(endpoints: &[Endpoint]) -> bool {
+    let mut values = endpoints.iter().map(|e| e.project_module.trim()).filter(|s| !s.is_empty());
+    let Some(first) = values.next() else { return false };
+    values.any(|other| other != first)
+}
+
+/// The first-level folder of an endpoint: multi-module projects use the Maven
+/// artifactId/module directory, single-module projects the package-derived
+/// feature module; each falls back to the other. Empty means no first level.
+fn export_module(endpoint: &Endpoint, multi_module: bool) -> String {
+    let (first, second) = if multi_module {
+        (&endpoint.project_module, &endpoint.module)
+    } else {
+        (&endpoint.module, &endpoint.project_module)
+    };
+    let first = first.trim();
+    if first.is_empty() { second.trim().to_owned() } else { first.to_owned() }
+}
+
+/// One queued endpoint's category coordinates, parsed from its queue item.
+struct ExportTarget {
+    module: String,
+    class: String,
+    /// The class name; also the old flat category name used for migration.
+    legacy: String,
+    /// False for queue items written by older plugin versions (`cat` only).
+    nested: bool,
+}
+
+impl ExportTarget {
+    fn from_item(item: &Value, lang: i18n::Lang) -> Self {
+        let cat = item.get("cat").and_then(Value::as_str).unwrap_or(i18n::DEFAULT_CATEGORY.get(lang)).to_owned();
+        let nested = item.get("module").is_some() || item.get("class").is_some();
+        let module = item.get("module").and_then(Value::as_str).unwrap_or("").trim().to_owned();
+        let class = item
+            .get("class")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| cat.clone());
+        ExportTarget { module, class, legacy: cat, nested }
     }
-    cache.insert(name.to_owned(), created.id.clone());
-    Some(created.id)
+
+    fn display(&self) -> String {
+        if self.module.is_empty() { self.class.clone() } else { format!("{}/{}", self.module, self.class) }
+    }
+}
+
+/// Cache key for a folder: (parent id, name). `\u{0}` cannot occur in a folder
+/// id (UUID or numeric) and keeps names containing `/` unambiguous.
+fn cat_key(parent_id: &str, name: &str) -> String {
+    format!("{parent_id}\u{0}{name}")
+}
+
+/// Resolves folders for one export: the category menu is loaded once, newly
+/// created folders are appended to it, and `cache` maps (parent, name) to ids
+/// across batches. `hierarchical` is false for servers that do not return
+/// `parentId` (plain YApi); those keep the old flat categories.
+struct FolderResolver<'a> {
+    client: &'a yapi::Client,
+    cache: &'a mut HashMap<String, String>,
+    list: yapi::CategoryList,
+}
+
+impl<'a> FolderResolver<'a> {
+    fn load(client: &'a yapi::Client, cache: &'a mut HashMap<String, String>) -> Self {
+        let list = client.list_categories().unwrap_or_default();
+        FolderResolver { client, cache, list }
+    }
+
+    fn hierarchical(&self) -> bool {
+        self.list.hierarchical
+    }
+
+    fn invalidate(&mut self, parent_id: Option<&str>, name: &str) {
+        self.cache.remove(&cat_key(parent_id.unwrap_or(""), name));
+    }
+
+    fn refresh(&mut self) {
+        if let Ok(list) = self.client.list_categories() {
+            self.list = list;
+        }
+    }
+
+    /// The folder `name` under `parent_id`, from cache → server list → create.
+    fn resolve(&mut self, parent_id: Option<&str>, name: &str) -> Option<String> {
+        let key = cat_key(parent_id.unwrap_or(""), name);
+        if let Some(id) = self.cache.get(&key).filter(|id| !id.is_empty()) {
+            return Some(id.clone());
+        }
+        if let Some(found) = self
+            .list
+            .items
+            .iter()
+            .find(|c| !c.id.is_empty() && c.name == name && c.parent_id.as_deref() == parent_id)
+            .map(|c| c.id.clone())
+        {
+            self.cache.insert(key, found.clone());
+            return Some(found);
+        }
+        let created = self.client.create_category(name, category_desc(), parent_id).ok()?;
+        if created.id.is_empty() {
+            return None;
+        }
+        self.cache.insert(key, created.id.clone());
+        self.list.items.push(created.clone());
+        Some(created.id)
+    }
+
+    /// Creates a brand-new folder even when the server list still names the
+    /// broken one (the stale-category self-heal path).
+    fn create_fresh(&mut self, parent_id: Option<&str>, name: &str) -> Option<String> {
+        let created = self.client.create_category(name, category_desc(), parent_id).ok()?;
+        if created.id.is_empty() {
+            return None;
+        }
+        self.cache.insert(cat_key(parent_id.unwrap_or(""), name), created.id.clone());
+        self.list.items.push(created.clone());
+        Some(created.id)
+    }
+}
+
+/// Resolves the target folder id for an export target. Returns the folder id and
+/// the module folder id (when one was resolved).
+fn resolve_target(
+    resolver: &mut FolderResolver<'_>,
+    target: &ExportTarget,
+    managed_modules: &mut HashSet<String>,
+) -> Result<(String, Option<String>), String> {
+    if !resolver.hierarchical() || !target.nested {
+        // Old flat mode: plain YApi servers have no parents, and old queue items
+        // only name a root category — `resolve(None, …)` matches that by name.
+        return resolver.resolve(None, &target.legacy).map(|id| (id, None)).ok_or_else(|| target.legacy.clone());
+    }
+    let module_id = if target.module.is_empty() {
+        None
+    } else {
+        let id = resolver.resolve(None, &target.module).ok_or_else(|| target.display())?;
+        managed_modules.insert(id.clone());
+        Some(id)
+    };
+    let class_id = resolver.resolve(module_id.as_deref(), &target.class).ok_or_else(|| target.display())?;
+    Ok((class_id, module_id))
+}
+
+/// Rebuilds the failing folder chain once: the module folder is resolved
+/// (recreated when it vanished), and the class folder is always created fresh
+/// because the server may still list the id it keeps rejecting.
+fn rebuild_target(
+    resolver: &mut FolderResolver<'_>,
+    target: &ExportTarget,
+    managed_modules: &mut HashSet<String>,
+) -> Option<String> {
+    if !resolver.hierarchical() || !target.nested {
+        resolver.invalidate(None, &target.legacy);
+        return resolver.create_fresh(None, &target.legacy);
+    }
+    let module_id = if target.module.is_empty() {
+        None
+    } else {
+        resolver.invalidate(None, &target.module);
+        let id = resolver.resolve(None, &target.module)?;
+        managed_modules.insert(id.clone());
+        Some(id)
+    };
+    resolver.invalidate(module_id.as_deref(), &target.class);
+    resolver.create_fresh(module_id.as_deref(), &target.class)
+}
+
+/// Lists the APIs of one folder as `"METHOD path" → id`; failures degrade to an
+/// empty map, exactly like the old per-category lookup.
+fn known_apis(client: &yapi::Client, cat_id: &str) -> HashMap<String, String> {
+    client
+        .list_apis(cat_id)
+        .map(|apis| {
+            apis.into_iter()
+                .map(|a| (format!("{} {}", a.method.to_uppercase(), a.path), a.id))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Stops a queue that was built for another server or another token: nothing is
@@ -561,13 +731,18 @@ impl ApiMocktle {
             }
         };
 
-        // One category per controller: `TicketOrderController`, `PayController`, …
+        // Nested folders: module → class (annotation display name) → the API
+        // entry itself. `cat` stays as the class name so an older plugin reading
+        // this queue still files by the old flat categories.
         let depth = scan_options().depth;
+        let multi_module = is_multi_module(&scanned.endpoints);
         let items: Vec<Value> = picked
             .iter()
             .map(|endpoint| {
                 json!({
                     "cat": endpoint.class_name.clone(),
+                    "module": export_module(endpoint, multi_module),
+                    "class": class_label(endpoint),
                     "doc": yapi::api_doc(endpoint, &scanned.dto, depth, i18n::lang()),
                 })
             })
@@ -656,10 +831,12 @@ impl ApiMocktle {
         let queued = items.len();
         let client = yapi::Client { base: cfg.base.clone(), token: cfg.token.clone(), project_id: project_id.clone() };
 
-        // Category ids are kept between retries: every lookup is a round trip,
-        // and a new lookup is needed only for a category not yet cached.
+        // Folder ids are kept between retries keyed by (parent id, name); the
+        // server menu is loaded once per flush and refreshed only when a save
+        // reports a stale folder.
         let mut categories = load_categories(&base, &project_id);
         let mut known: HashMap<String, HashMap<String, String>> = HashMap::new();
+        let mut managed_modules: HashSet<String> = HashSet::new();
         let mut saved = 0usize;
         let mut failed: Vec<String> = Vec::new();
         let mut rest: Vec<Value> = Vec::new();
@@ -669,73 +846,93 @@ impl ApiMocktle {
         let total = items.len();
         let mut items_iter = items.into_iter();
 
-        while let Some(item) = items_iter.next() {
-            // Production has no total wall-clock cutoff: every report below
-            // renews the host's 60 s task allowance, and `last_success` resets
-            // on each saved interface. Only cancellation, a test-injected
-            // elapsed budget, or a server making no progress for 20 s leaves
-            // the rest queued for the scheduled retry.
-            let test_cutoff = self
-                .export_budget_override
-                .is_some_and(|budget| sent >= 5 && started.elapsed() > budget);
-            let stalled = self.export_budget_override.is_none()
-                && sent >= 5
-                && last_success.elapsed() > EXPORT_STALL_BUDGET;
-            if task.is_cancelled() || test_cutoff || stalled {
-                rest.push(item);
-                rest.extend(items_iter);
-                break;
-            }
-            sent += 1;
-            // Renews the task's 60 s allowance. Cheap enough to do per interface:
-            // the host throttles UI updates to ~10/s on its side.
-            task.report(sent as u32, Some(total as u32), None);
-            let category = item
-                .get("cat")
-                .and_then(Value::as_str)
-                .unwrap_or(i18n::DEFAULT_CATEGORY.get(lang))
-                .to_owned();
-            let doc = item.get("doc").cloned().unwrap_or(Value::Null);
-            let Some(cat_id) = resolve_category(&client, &category, &mut categories) else {
-                failed.push(i18n::category_unavailable(&category));
-                continue;
-            };
-            let existing = match known.get(&cat_id) {
-                Some(map) => map.clone(),
-                None => {
-                    let map = client
-                        .list_apis(&cat_id)
-                        .map(|apis| {
-                            apis.into_iter()
-                                .map(|a| (format!("{} {}", a.method.to_uppercase(), a.path), a.id))
-                                .collect::<HashMap<_, _>>()
+        {
+            let mut resolver = FolderResolver::load(&client, &mut categories);
+            while let Some(item) = items_iter.next() {
+                // Production has no total wall-clock cutoff: every report below
+                // renews the host's 60 s task allowance, and `last_success` resets
+                // on each saved interface. Only cancellation, a test-injected
+                // elapsed budget, or a server making no progress for 20 s leaves
+                // the rest queued for the scheduled retry.
+                let test_cutoff = self
+                    .export_budget_override
+                    .is_some_and(|budget| sent >= 5 && started.elapsed() > budget);
+                let stalled = self.export_budget_override.is_none()
+                    && sent >= 5
+                    && last_success.elapsed() > EXPORT_STALL_BUDGET;
+                if task.is_cancelled() || test_cutoff || stalled {
+                    rest.push(item);
+                    rest.extend(items_iter);
+                    break;
+                }
+                sent += 1;
+                // Renews the task's 60 s allowance. Cheap enough to do per interface:
+                // the host throttles UI updates to ~10/s on its side.
+                task.report(sent as u32, Some(total as u32), None);
+                let target = ExportTarget::from_item(&item, lang);
+                let doc = item.get("doc").cloned().unwrap_or(Value::Null);
+                let (cat_id, _module_id) = match resolve_target(&mut resolver, &target, &mut managed_modules) {
+                    Ok(found) => found,
+                    Err(category) => {
+                        failed.push(i18n::category_unavailable(&category));
+                        continue;
+                    }
+                };
+                let method = doc.get("method").and_then(Value::as_str).unwrap_or("GET");
+                let path = doc.get("path").and_then(Value::as_str).unwrap_or("");
+                let key = format!("{method} {path}");
+
+                if !known.contains_key(&cat_id) {
+                    let map = known_apis(&client, &cat_id);
+                    known.insert(cat_id.clone(), map);
+                }
+                let mut existing = known.get(&cat_id).and_then(|map| map.get(&key)).cloned();
+                // Migrate an interface still sitting in the old flat category
+                // named after the class (`cat`): find it there by METHOD path
+                // and carry its id into the save, which tells the server to move
+                // it into the new class folder.
+                if existing.is_none() && resolver.hierarchical() && target.nested {
+                    let legacy_id = resolver
+                        .list
+                        .items
+                        .iter()
+                        .find(|c| {
+                            c.parent_id.is_none()
+                                && !c.id.is_empty()
+                                && c.name == target.legacy
+                                && c.id != cat_id
+                                && !managed_modules.contains(&c.id)
                         })
-                        .unwrap_or_default();
-                    known.insert(cat_id.clone(), map.clone());
-                    map
+                        .map(|c| c.id.clone());
+                    if let Some(legacy_id) = legacy_id {
+                        if !known.contains_key(&legacy_id) {
+                            let map = known_apis(&client, &legacy_id);
+                            known.insert(legacy_id.clone(), map);
+                        }
+                        existing = known.get(&legacy_id).and_then(|map| map.get(&key)).cloned();
+                    }
                 }
-            };
-            let method = doc.get("method").and_then(Value::as_str).unwrap_or("GET");
-            let path = doc.get("path").and_then(Value::as_str).unwrap_or("");
-            let key = format!("{method} {path}");
-            match client.save_api(&doc, &cat_id, existing.get(&key).map(String::as_str)) {
-                Ok(()) => {
-                    saved += 1;
-                    last_success = Instant::now();
-                }
-                Err(first) => {
-                    // A cached id can belong to a deleted or foreign category,
-                    // which the server answers with a category error. Rebuild it
-                    // once instead of failing the interface.
-                    match rebuild_category(&client, &category, &mut categories) {
-                        Some(fresh) if fresh != cat_id => match client.save_api(&doc, &fresh, None) {
-                            Ok(()) => {
-                                saved += 1;
-                                last_success = Instant::now();
-                            }
-                            Err(second) => failed.push(i18n::failed_endpoint(&key, &second.to_string())),
-                        },
-                        _ => failed.push(i18n::failed_endpoint(&key, &first.to_string())),
+
+                match client.save_api(&doc, &cat_id, existing.as_deref()) {
+                    Ok(()) => {
+                        saved += 1;
+                        last_success = Instant::now();
+                    }
+                    Err(first) => {
+                        // A cached id can belong to a deleted or foreign folder.
+                        // Reload the menu, rebuild the chain (recreating what
+                        // vanished) and retry once with the same existing id.
+                        resolver.refresh();
+                        match rebuild_target(&mut resolver, &target, &mut managed_modules) {
+                            Some(fresh) => match client.save_api(&doc, &fresh, existing.as_deref()) {
+                                Ok(()) => {
+                                    saved += 1;
+                                    last_success = Instant::now();
+                                }
+                                Err(second) => failed.push(i18n::failed_endpoint(&key, &second.to_string())),
+                            },
+                            None => failed.push(i18n::failed_endpoint(&key, &first.to_string())),
+                        }
                     }
                 }
             }
@@ -1238,15 +1435,44 @@ impl ApiMocktle {
             }
         };
         let client = yapi::Client { base: cfg.base, token: cfg.token, project_id };
-        let cat = client.find_or_create_category(&endpoint.class_name, category_desc())?;
-        let existing = client
-            .list_apis(&cat.id)
-            .unwrap_or_default()
-            .into_iter()
-            .find(|a| a.path == endpoint.path && a.method.eq_ignore_ascii_case(&endpoint.yapi_method()))
-            .map(|a| a.id);
+        // Single export resolves against the live menu (no persisted cache), so
+        // a folder deleted since the last batch is recreated instead of reused
+        // from a stale id. The target path matches the full export exactly.
+        let multi_module = is_multi_module(&scanned.endpoints);
+        let target = ExportTarget {
+            module: export_module(endpoint, multi_module),
+            class: class_label(endpoint),
+            legacy: endpoint.class_name.clone(),
+            nested: true,
+        };
+        let mut cache: HashMap<String, String> = HashMap::new();
+        let mut resolver = FolderResolver::load(&client, &mut cache);
+        let mut managed_modules: HashSet<String> = HashSet::new();
+        let cat_id = match resolve_target(&mut resolver, &target, &mut managed_modules) {
+            Ok((id, _)) => id,
+            Err(display) => return Err(Error::Failed(i18n::category_unavailable(&display))),
+        };
+        let key = format!("{} {}", endpoint.yapi_method().to_uppercase(), endpoint.path);
+        let mut existing = known_apis(&client, &cat_id).get(&key).cloned();
+        if existing.is_none() && resolver.hierarchical() {
+            let legacy_id = resolver
+                .list
+                .items
+                .iter()
+                .find(|c| {
+                    c.parent_id.is_none()
+                        && !c.id.is_empty()
+                        && c.name == target.legacy
+                        && c.id != cat_id
+                        && !managed_modules.contains(&c.id)
+                })
+                .map(|c| c.id.clone());
+            if let Some(legacy_id) = legacy_id {
+                existing = known_apis(&client, &legacy_id).get(&key).cloned();
+            }
+        }
         let doc = yapi::api_doc(endpoint, &scanned.dto, scan_options().depth, i18n::lang());
-        client.save_api(&doc, &cat.id, existing.as_deref())?;
+        client.save_api(&doc, &cat_id, existing.as_deref())?;
         Ok(i18n::synced(&endpoint.label()))
     }
 
@@ -2213,5 +2439,309 @@ public class UploadController {
         assert!(!shown.contains(TOKEN), "{shown}");
         assert!(shown.contains("Request failed"), "the response body is still shown: {shown}");
         assert!(shown.contains("token=…"), "the parameter is still named: {shown}");
+    }
+
+    // ---- 嵌套分类：模块 → 类（@Api tags 显示名）→ 方法 ----
+
+    fn json_bodies(host: &MockHost, marker: &str) -> Vec<Value> {
+        host.requests()
+            .iter()
+            .filter(|r| r.url.contains(marker))
+            .map(|r| serde_json::from_slice(&r.body.clone().unwrap_or_default()).unwrap_or(Value::Null))
+            .collect()
+    }
+
+    /// A project with `files` (project-relative path → source) and a fake
+    /// ApiMocktle server that speaks the nested-folder extension: `getCatMenu`
+    /// exposes `parentId`, `add_cat` honours `parent_id` and hands out ids
+    /// `c0`, `c1`, … in call order. Returns the created folders for inspection.
+    fn project_with_nested_server(
+        files: Vec<(&'static str, String)>,
+    ) -> (MockHost, std::rc::Rc<std::cell::RefCell<Vec<Value>>>) {
+        let host = MockHost::install().with_capabilities(&[
+            "project.read",
+            "storage",
+            "net:localhost",
+            "net:127.0.0.1",
+            "clipboard",
+        ]);
+        host.set_locale("zh-CN");
+        host.add_project("/proj");
+        host.set_project_root(Some("/proj"));
+        let mut paths = Vec::new();
+        for (rel, text) in &files {
+            let path = format!("/proj/{rel}");
+            host.add_file(&path, text.as_str());
+            paths.push(path);
+        }
+        host.set_setting("serverUrl", "\"http://localhost:4000\"");
+        host.set_setting("token", "\"secret-token\"");
+        host.set_setting("includeKotlin", "false");
+        host.set_setting("schemaDepth", "2");
+        host.set_setting("resolveDependencyJars", "false");
+        host.on_search(move |_query, _limit| {
+            Ok(TextSearch {
+                matches: paths
+                    .iter()
+                    .map(|path| TextMatch {
+                        location: Location {
+                            path: path.clone(),
+                            range: Range::new(Position::new(0, 0), Position::new(0, 1)),
+                        },
+                        line: String::new(),
+                    })
+                    .collect(),
+                limit_hit: false,
+            })
+        });
+        // Real ApiMocktle creates a default root folder when a project has none,
+        // and that item carries `parentId: null` — which is how the plugin tells
+        // a nested-folder server from a plain YApi one.
+        let cats: std::rc::Rc<std::cell::RefCell<Vec<Value>>> = std::rc::Rc::new(std::cell::RefCell::new(vec![json!({
+            "_id": "default", "name": "默认分类", "desc": "", "index": 0, "parentId": null
+        })]));
+        let state = cats.clone();
+        let next = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        host.on_fetch(move |request| {
+            let url = request.url.as_str();
+            if url.contains("/api/project/list") {
+                reply(200, json!({ "errcode": 0, "data": [{ "_id": "p1", "name": "Demo" }] }))
+            } else if url.contains("/api/interface/getCatMenu") {
+                reply(200, json!({ "errcode": 0, "data": state.borrow().clone() }))
+            } else if url.contains("/api/interface/add_cat") {
+                let body: Value = serde_json::from_slice(&request.body.clone().unwrap_or_default()).unwrap_or(Value::Null);
+                let name = body.get("name").and_then(|v| v.as_str()).unwrap_or("x").to_owned();
+                let parent = body.get("parent_id").cloned().unwrap_or(Value::Null);
+                let id = format!("c{}", next.get());
+                next.set(next.get() + 1);
+                state.borrow_mut().push(json!({
+                    "_id": id, "name": name, "desc": "", "index": 0, "parentId": parent
+                }));
+                reply(200, json!({ "errcode": 0, "data": { "_id": id, "name": name } }))
+            } else if url.contains("/api/interface/list_cat") {
+                reply(200, json!({ "errcode": 0, "data": { "list": [] } }))
+            } else if url.contains("/api/interface/save") {
+                reply(200, json!({ "errcode": 0 }))
+            } else {
+                reply(404, json!({ "errcode": 404 }))
+            }
+        });
+        (host, cats)
+    }
+
+    fn pay_callback_source() -> String {
+        "package cn.acme.pay.controller;\n\n@Api(tags = \"微信支付回调V2\")\n@RestController\npublic class PayCallbackController {\n    @ApiOperation(\"支付回调\")\n    @PostMapping(\"/callback\")\n    public String callback() { return null; }\n}\n".to_owned()
+    }
+
+    #[test]
+    fn export_files_interfaces_under_module_then_annotation_name() {
+        let (host, cats) =
+            project_with_nested_server(vec![("src/cn/acme/pay/controller/PayCallbackController.java", pay_callback_source())]);
+        let mut plugin = ApiMocktle::default();
+        let text = plugin.run_command("export-project", &host.invocation(), None).unwrap().unwrap();
+        assert!(text.contains("已同步到 ApiMocktle"), "{text}");
+
+        let created = json_bodies(&host, "/api/interface/add_cat");
+        assert_eq!(created.len(), 2, "{created:?}");
+        assert_eq!(created[0]["name"], "pay", "单模块工程一级用包派生的 module");
+        assert!(created[0].get("parent_id").is_none(), "模块目录挂在根下: {}", created[0]);
+        assert_eq!(created[1]["name"], "微信支付回调V2", "二级目录取 @Api(tags) 显示名");
+        assert_eq!(created[1]["parent_id"], "c0");
+        assert_eq!(cats.borrow()[1]["parentId"], Value::Null, "c0 是模块目录，挂在根下");
+        assert_eq!(cats.borrow()[2]["parentId"], "c0", "c1 是类目录，挂在模块目录下");
+
+        let saves = json_bodies(&host, "/api/interface/save");
+        assert_eq!(saves.len(), 1);
+        assert_eq!(saves[0]["catid"], "c1");
+        assert_eq!(saves[0]["tags"], json!(["微信支付回调V2"]));
+        assert_eq!(saves[0]["tag"], json!(["微信支付回调V2"]));
+        assert!(saves[0]["markdown"].as_str().unwrap_or("").contains("PayCallbackController#callback"));
+
+        // 第二次导出：目录缓存命中，不再 add_cat，仍保存到同一个类目录。
+        plugin.run_command("export-project", &host.invocation(), None).unwrap().unwrap();
+        assert_eq!(json_bodies(&host, "/api/interface/add_cat").len(), 2, "重复导出不应新建目录");
+        let saves = json_bodies(&host, "/api/interface/save");
+        assert_eq!(saves.len(), 2);
+        assert_eq!(saves[1]["catid"], "c1");
+    }
+
+    #[test]
+    fn controllers_sharing_a_display_name_share_one_class_folder() {
+        let files = vec![
+            (
+                "src/cn/acme/pay/PayController.java",
+                "package cn.acme.pay;\n\n@Api(tags = \"支付\")\n@RestController\npublic class PayController {\n    @GetMapping(\"/pay/a\")\n    public String a() { return null; }\n}\n".to_owned(),
+            ),
+            (
+                "src/cn/acme/pay/RefundController.java",
+                "package cn.acme.pay;\n\n@Api(tags = \"支付\")\n@RestController\npublic class RefundController {\n    @GetMapping(\"/pay/b\")\n    public String b() { return null; }\n}\n".to_owned(),
+            ),
+        ];
+        let (host, _cats) = project_with_nested_server(files);
+        let mut plugin = ApiMocktle::default();
+        plugin.run_command("export-project", &host.invocation(), None).unwrap().unwrap();
+        let created = json_bodies(&host, "/api/interface/add_cat");
+        assert_eq!(created.len(), 2, "模块目录 + 共用的类目录: {created:?}");
+        assert_eq!(created[0]["name"], "pay");
+        assert_eq!(created[1]["name"], "支付");
+        let saves = json_bodies(&host, "/api/interface/save");
+        assert_eq!(saves.len(), 2);
+        assert!(saves.iter().all(|s| s["catid"] == "c1"), "{saves:?}");
+    }
+
+    #[test]
+    fn multi_module_projects_use_the_maven_module_and_keep_same_named_classes_apart() {
+        let files = vec![
+            (
+                "wallet-service-a/src/main/java/com/acme/wallet/controller/WalletController.java",
+                "package com.acme.wallet.controller;\n\n@RestController\n@RequestMapping(\"/wallet-a\")\npublic class WalletController {\n    @GetMapping(\"/list\")\n    public String list() { return null; }\n}\n".to_owned(),
+            ),
+            (
+                "wallet-service-b/src/main/java/com/acme/wallet/controller/WalletController.java",
+                "package com.acme.wallet.controller;\n\n@RestController\n@RequestMapping(\"/wallet-b\")\npublic class WalletController {\n    @GetMapping(\"/list\")\n    public String list() { return null; }\n}\n".to_owned(),
+            ),
+        ];
+        let (host, _cats) = project_with_nested_server(files);
+        let mut plugin = ApiMocktle::default();
+        plugin.run_command("export-project", &host.invocation(), None).unwrap().unwrap();
+        let created = json_bodies(&host, "/api/interface/add_cat");
+        assert_eq!(created.len(), 4, "{created:?}");
+        assert_eq!(created[0]["name"], "wallet-service-a");
+        assert_eq!(created[1]["name"], "WalletController");
+        assert_eq!(created[1]["parent_id"], "c0");
+        assert_eq!(created[2]["name"], "wallet-service-b");
+        assert_eq!(created[3]["name"], "WalletController");
+        assert_eq!(created[3]["parent_id"], "c2", "跨模块同名类各用各的父目录");
+        let saves = json_bodies(&host, "/api/interface/save");
+        assert_eq!(saves.len(), 2);
+        let mut catids: Vec<String> =
+            saves.iter().filter_map(|s| s["catid"].as_str().map(str::to_owned)).collect();
+        catids.sort_unstable();
+        assert_eq!(catids, vec!["c1".to_owned(), "c3".to_owned()]);
+    }
+
+    #[test]
+    fn an_interface_in_the_old_flat_category_is_moved_to_the_new_class_folder() {
+        let (host, _) = project_with_nested_server(vec![(
+            "src/cn/acme/pay/PayController.java",
+            "package cn.acme.pay;\n\n@Api(tags = \"支付\")\n@RestController\npublic class PayController {\n    @GetMapping(\"/pay\")\n    public String pay() { return null; }\n}\n".to_owned(),
+        )]);
+        // The server already holds the old flat category `PayController` with the API in it.
+        let state = std::rc::Rc::new(std::cell::RefCell::new(vec![json!({
+            "_id": "legacy", "name": "PayController", "desc": "", "index": 0, "parentId": null
+        })]));
+        let st = state.clone();
+        let next = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        host.on_fetch(move |request| {
+            let url = request.url.as_str();
+            if url.contains("/api/project/list") {
+                reply(200, json!({ "errcode": 0, "data": [{ "_id": "p1", "name": "Demo" }] }))
+            } else if url.contains("/api/interface/getCatMenu") {
+                reply(200, json!({ "errcode": 0, "data": st.borrow().clone() }))
+            } else if url.contains("/api/interface/add_cat") {
+                let body: Value = serde_json::from_slice(&request.body.clone().unwrap_or_default()).unwrap_or(Value::Null);
+                let name = body.get("name").and_then(|v| v.as_str()).unwrap_or("x").to_owned();
+                let parent = body.get("parent_id").cloned().unwrap_or(Value::Null);
+                let id = format!("c{}", next.get());
+                next.set(next.get() + 1);
+                st.borrow_mut().push(json!({ "_id": id, "name": name, "parentId": parent }));
+                reply(200, json!({ "errcode": 0, "data": { "_id": id, "name": name } }))
+            } else if url.contains("/api/interface/list_cat") {
+                if url.contains("catid=legacy") {
+                    reply(200, json!({ "errcode": 0, "data": { "list": [
+                        { "_id": "api-legacy", "title": "支付", "path": "/pay", "method": "GET" }
+                    ] } }))
+                } else {
+                    reply(200, json!({ "errcode": 0, "data": { "list": [] } }))
+                }
+            } else if url.contains("/api/interface/save") {
+                reply(200, json!({ "errcode": 0 }))
+            } else {
+                reply(404, json!({ "errcode": 404 }))
+            }
+        });
+        let mut plugin = ApiMocktle::default();
+        plugin.run_command("export-project", &host.invocation(), None).unwrap().unwrap();
+        let created = json_bodies(&host, "/api/interface/add_cat");
+        assert_eq!(created.len(), 2, "{created:?}");
+        assert_eq!(created[0]["name"], "pay");
+        assert_eq!(created[1]["name"], "支付");
+        assert_eq!(created[1]["parent_id"], "c0");
+        let saves = json_bodies(&host, "/api/interface/save");
+        assert_eq!(saves.len(), 1);
+        assert_eq!(saves[0]["catid"], "c1");
+        assert_eq!(saves[0]["id"], "api-legacy", "带旧记录 id 保存，服务端据此迁移归属");
+    }
+
+    #[test]
+    fn a_legacy_queue_item_still_exports_flat_on_a_nested_server() {
+        let (host, _cats) = project_with_nested_server(vec![(
+            "src/cn/acme/pay/controller/PayCallbackController.java",
+            pay_callback_source(),
+        )]);
+        let queue = json!({
+            "base": "http://localhost:4000",
+            "auth": fingerprint("secret-token"),
+            "project_id": "p1",
+            "items": [
+                { "cat": "PayCallbackController", "doc": { "method": "GET", "path": "/old", "title": "old" } }
+            ],
+        });
+        host::storage::set(QUEUE_KEY, &queue.to_string()).unwrap();
+        let mut plugin = ApiMocktle::default();
+        plugin.handle_events(&[Event::Scheduled], &host.invocation());
+        let created = json_bodies(&host, "/api/interface/add_cat");
+        assert_eq!(created.len(), 1, "{created:?}");
+        assert_eq!(created[0]["name"], "PayCallbackController", "旧队列项按旧平铺分类名发送");
+        assert!(created[0].get("parent_id").is_none());
+        let saves = json_bodies(&host, "/api/interface/save");
+        assert_eq!(saves.len(), 1);
+        assert_eq!(saves[0]["catid"], "c0");
+    }
+
+    #[test]
+    fn an_old_server_without_parent_ids_keeps_flat_class_name_categories() {
+        let (host, _) =
+            project_with_nested_server(vec![("src/cn/acme/pay/controller/PayCallbackController.java", pay_callback_source())]);
+        host.on_fetch(|request| {
+            let url = request.url.as_str();
+            if url.contains("/api/project/list") {
+                reply(200, json!({ "errcode": 0, "data": [{ "_id": "p1", "name": "Demo" }] }))
+            } else if url.contains("/api/interface/getCatMenu") {
+                // No parentId key anywhere: a plain YApi / old ApiMocktle server.
+                reply(200, json!({ "errcode": 0, "data": [{ "_id": "old", "name": "PayCallbackController" }] }))
+            } else if url.contains("/api/interface/add_cat") {
+                reply(200, json!({ "errcode": 0, "data": { "_id": "c9", "name": "x" } }))
+            } else if url.contains("/api/interface/list_cat") {
+                reply(200, json!({ "errcode": 0, "data": { "list": [] } }))
+            } else if url.contains("/api/interface/save") {
+                reply(200, json!({ "errcode": 0 }))
+            } else {
+                reply(404, json!({ "errcode": 404 }))
+            }
+        });
+        let mut plugin = ApiMocktle::default();
+        plugin.run_command("export-project", &host.invocation(), None).unwrap().unwrap();
+        assert!(json_bodies(&host, "/api/interface/add_cat").is_empty(), "旧服务端复用按类名匹配的分类");
+        let saves = json_bodies(&host, "/api/interface/save");
+        assert_eq!(saves.len(), 1);
+        assert_eq!(saves[0]["catid"], "old");
+        assert_eq!(saves[0]["tags"], json!(["微信支付回调V2"]), "文档标签仍是显示名");
+    }
+
+    #[test]
+    fn export_one_uses_the_same_nested_folder_path_as_the_full_export() {
+        let (host, _cats) =
+            project_with_nested_server(vec![("src/cn/acme/pay/controller/PayCallbackController.java", pay_callback_source())]);
+        let mut plugin = ApiMocktle::default();
+        plugin.export_one(&host.invocation(), 0, Some("p1".into()), None).unwrap();
+        let created = json_bodies(&host, "/api/interface/add_cat");
+        assert_eq!(created.len(), 2, "{created:?}");
+        assert_eq!(created[0]["name"], "pay");
+        assert_eq!(created[1]["name"], "微信支付回调V2");
+        assert_eq!(created[1]["parent_id"], "c0");
+        let saves = json_bodies(&host, "/api/interface/save");
+        assert_eq!(saves.len(), 1);
+        assert_eq!(saves[0]["catid"], "c1");
     }
 }

@@ -55,8 +55,13 @@ Two things only: **browsing endpoints** and **exporting to ApiMocktle**.
   not exported (the upstream IntelliJ plugin does not export them either).
 - **Dashboard**: a bottom tool window grouped by controller, with search, path and parameter details, and
   go-to-source.
-- **Export**: a personal token plus a target-project picker; categories are created automatically and existing
-  endpoints are matched and updated by `method + path`. Request and response bodies are written as JSON Schema:
+- **Export**: a personal token plus a target-project picker; folders are created automatically and existing
+  endpoints are matched and updated by `method + path`. Folders are nested as **module → class → method**: the first
+  level is the Maven module (`project_module`) in multi-module projects and the package-derived feature module in
+  single-module projects; the second level is the class display name from `@Api(tags = "…")` / `@Tag(name = "…")`
+  (class name when absent); each method is an API entry under its class folder. Interfaces still in the old flat
+  `xxxController` folders are migrated on the next export, and servers without `parentId` in `getCatMenu` fall back to
+  the old flat categories. Request and response bodies are written as JSON Schema:
   wrapper types declared in the project (`Result<T>`, `ApiResponse<T>`, …) keep their own fields and have the type
   argument substituted into `data` and friends (`Result<List<UserDto>>` exports as `{code, msg, data: [...]}`),
   while framework wrappers with no definition (`ResponseEntity<T>`, `Optional<T>`) are still unwrapped.
@@ -255,8 +260,14 @@ prefix comparison, so granting `~/.m2/repository` does not cover `D:\maven\repo`
 Skipping step 2 does not fail silently: the plugin posts a notification and logs the exact `fs.read:` path to use,
 the dependency types degrade to `object`, and everything else keeps working.
 
-Categories are always generated from the controller class name (`TicketOrderController`, `PayController`, …); there
-is no switch for a single shared category.
+Folders are nested as **module → class → method**: the first level is the module name (Maven `artifactId`/module
+directory in multi-module projects, falling back to the package-derived `module`; the package-derived `module` in
+single-module projects, falling back to `project_module`), the second level is the class display name
+(`@Api(tags = "…")` / `@Tag(name = "…")`, falling back to the class name), and each API entry sits under its class
+folder. Controllers sharing a display name in one module share one class folder; `doc.tags`/`doc.tag` use the display
+name too. Interfaces in the old flat categories (root folder named after the class) are moved into the new folders on
+the next export; old servers without nested folders fall back to flat class-name categories. There is no switch for a
+single shared category.
 
 ## Usage
 

@@ -49,7 +49,8 @@ OpenIDEA 插件运行在 WASM 沙箱里，没有 Java PSI、没有 Swing、没�
   Java 与 Kotlin 两种参数写法都识别。Form 类参数（`@RequestPart` / `@FormParam` / `@ModelAttribute`）写入
   `req_body_form` 且 `req_body_type` 为 `form`；Cookie 参数只识别、不导出（上游 IntelliJ 版同样不导出）。
 - **仪表盘**：底部工具窗口，按控制器分组、搜索、查看路径与参数、跳到源码。
-- **导出**：个人令牌 + 目标项目下拉选择，自动创建分类、按 `method + path` 识别已有接口并更新；
+- **导出**：个人令牌 + 目标项目下拉选择，自动创建目录、按 `method + path` 识别已有接口并更新；
+  目录按 **模块 → 类 → 方法** 嵌套：多模块工程一级用 Maven 模块名（`project_module`，单模块工程用包派生的业务模块名），二级用类上 `@Api(tags = "…")` / `@Tag(name = "…")` 的显示名（无注解回退类名），方法即目录下的接口条目；旧版平铺分类（按 `xxxController` 命名）里的接口在下次导出时自动迁入新目录，重复导出不重复建目录。旧版 ApiMocktle（`getCatMenu` 不返回 `parentId`）自动退回旧的平铺分类行为；
   请求/响应体以 JSON Schema 写入：项目源码里定义的包装类型（`Result<T>`、`ApiResponse<T>`…）保留自己的
   字段，并把泛型实参代入 `data` 等字段（`Result<List<UserDto>>` 导出为 `{code, msg, data: [...]}`）；
   解析不到定义的框架包装（`ResponseEntity<T>`、`Optional<T>`）仍自动拆开。`Map<K, V>` 按 K 生成一个
@@ -227,7 +228,7 @@ cargo run --release --example component_api -- dist/plugin.wasm # 读组件的�
 漏了第 2 步时插件不会静默失败：会弹一条通知、并在日志里写明该把 `fs.read:` 改成什么路径，接口的依赖类型
 退化成 `object`，其余功能照常。
 
-分类固定按控制器类名生成（`TicketOrderController`、`PayController`…），不提供统一分类的开关。
+分类按 **模块 → 类 → 方法** 嵌套：一级目录 = 模块名（多模块工程用 Maven `artifactId`/模块目录名，空时回退包派生的 `module`；单模块工程用包派生的 `module`，空时回退 `project_module`），二级目录 = 类的显示名（`@Api(tags = "…")` / `@Tag(name = "…")`，无注解回退类名），接口条目挂在类目录下。同一模块下显示名相同的控制器共用一个类目录；`doc.tags`/`doc.tag` 同步使用显示名。旧版平铺分类（根下、名称 = 类名）里的接口会在下次导出时带原 id 迁入新目录；不支持嵌套目录的旧服务端自动退回按类名的平铺分类。不提供统一分类的开关。
 
 ## 使用
 
